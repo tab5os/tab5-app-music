@@ -1,17 +1,16 @@
-# M6.6: plays the WAV files in home:/music (SD card: /home/music).
-# Keyboard first: Up/Down pick, Enter plays, Space pauses, Left/Right seek,
-# Ctrl+Up/Ctrl+Down volume, S stops.
+# Music: plays FLAC, MP3, WAV and M3U8/M3U/M4U playlists from sd:/music
+# (and home:/music) with ID3v1/v2, FLAC Vorbis Comment, and WAV INFO metadata.
 id          = "com.tab5os.music"
 name        = "Music"
-version     = "1.0.0"
+version     = "2.1.0"
 entry       = "main.lua"
-memory_mb   = 2
-permissions = ["storage:music"]
+memory_mb   = 3
+permissions = ["storage:music", "files"]
 background  = true                    # keeps advancing to the next track off screen
 
 [[commands]]
 id    = "rescan"
-title = "Music: rescan home:/music"
+title = "Music: rescan sd:/music"
 
 [[commands]]
 id    = "toggle"

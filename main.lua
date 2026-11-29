@@ -1,6 +1,6 @@
--- Music (v2): keyboard-first WAV player for home:/music with shuffle, repeat
--- (off/all/one), prev/next, mute, clickable seek & volume bars, WAV metadata,
--- live track filter, and sleep timer.
+-- Music (v2.1): keyboard-first FLAC / MP3 / WAV player with M3U8 / M3U / M4U
+-- playlists, ID3v1/v2 + FLAC Vorbis + WAV INFO metadata, auto-loaded from
+-- sd:/music (and home:/music), shuffle, repeat, seek, filter, and sleep timer.
 local ui    = require "tb.ui"
 local audio = require "tb.audio"
 local fs    = require "tb.fs"
@@ -9,13 +9,17 @@ local kv    = require "tb.kv"
 
 local floor, min, max, sin = math.floor, math.min, math.max, math.sin
 
-local DIR = "home:/music"
+local ROOTS = { "sd:/music", "home:/music" }
 local s = ui.state{ files = {}, status = "", mode = "" }
-local all_files, files = {}, {}
+local all_tracks = {}     -- { path, name, size, ext, title, artist, album, year, genre, is_pl }
+local playlists  = {}     -- { path, name }
+local active_pl  = nil    -- nil = All Tracks, else { name, tracks = {...} }
+local files      = {}     -- currently visible entries (tracks or playlist items)
 local stream, cur
 local view, list_w
 local pos, dur, state, ducked = 0, 0, nil, false
 local title = "Nothing playing"
+local artist_album = ""
 local track_meta = ""
 local vol, route = audio.volume(), audio.route()
 local mute_saved = 70
@@ -37,6 +41,7 @@ end
 
 local function update_mode_text()
   local parts = {}
+  if active_pl then parts[#parts + 1] = "PL:" .. active_pl.name end
   if shuffle then parts[#parts + 1] = "Shuffle" end
   if rep_mode ~= "off" then parts[#parts + 1] = "Repeat:" .. rep_mode end
   if sleep_ends > 0 then
@@ -46,36 +51,140 @@ local function update_mode_text()
   s.mode = #parts > 0 and table.concat(parts, " · ") or "Normal"
 end
 
+local function strip_ext(name)
+  return (name:gsub("%.[^%.]+$", ""))
+end
+
+local function ext_of(name)
+  return (name:lower():match("%.([^%.]+)$") or "")
+end
+
+local AUDIO_EXT = { flac = true, mp3 = true, wav = true }
+local PL_EXT    = { m3u8 = true, m3u = true, m4u = true }
+
+local function dir_of(path)
+  return path:match("^(.*)/[^/]+$") or path
+end
+
+local function resolve_pl_entry(pl_dir, line)
+  line = line:gsub("^%s+", ""):gsub("%s+$", ""):gsub("\\", "/")
+  if line == "" or line:sub(1, 1) == "#" then return nil end
+  if line:match("^[a-zA-Z]+:/") then return line end
+  if line:sub(1, 4) == "/sd/" then return "sd:/" .. line:sub(5) end
+  if line:sub(1, 1) == "/" then return "sd:/" .. line:sub(2) end
+  return pl_dir .. "/" .. line
+end
+
+local function load_playlist(pl)
+  local txt, err = fs.read(pl.path)
+  if not txt then
+    ui.toast("Can't read playlist: " .. tostring(err), 2000)
+    return
+  end
+  -- Strip UTF-8 BOM if present
+  if txt:sub(1, 3) == "\239\187\191" then txt = txt:sub(4) end
+  local base = dir_of(pl.path)
+  local tracks = {}
+  local pending_title = nil
+  for raw in (txt .. "\n"):gmatch("([^\r\n]*)\r?\n") do
+    local line = raw:gsub("^%s+", ""):gsub("%s+$", "")
+    if line:sub(1, 8):upper() == "#EXTINF:" then
+      local lbl = line:match(",(.+)$")
+      if lbl and lbl ~= "" then pending_title = lbl:gsub("^%s+", "") end
+    elseif line ~= "" and line:sub(1, 1) ~= "#" then
+      local full = resolve_pl_entry(base, line)
+      if full then
+        local name = full:match("([^/]+)$") or full
+        local ext = ext_of(name)
+        if AUDIO_EXT[ext] then
+          local t = { path = full, name = name, size = 0, ext = ext, title = pending_title or strip_ext(name) }
+          local st = fs.stat(full)
+          if st then t.size = st.size or 0 end
+          tracks[#tracks + 1] = t
+        end
+      end
+      pending_title = nil
+    end
+  end
+  active_pl = { name = strip_ext(pl.name), path = pl.path, tracks = tracks }
+  update_mode_text()
+  ui.toast(string.format("Playlist %s (%d tracks)", active_pl.name, #tracks), 1500)
+end
+
 local function apply_filter()
   files = {}
   local items = {}
   local q = filter_q:lower()
-  for _, e in ipairs(all_files) do
-    if q == "" or e.name:lower():find(q, 1, true) then
-      files[#files + 1] = e.name
-      items[#items + 1] = string.format("%s\t%.1f MB", (e.name:gsub("%.([wW][aA][vV]|[mM][pP]3)$", ""):gsub("%.[wW][aA][vV]$", ""):gsub("%.[mM][pP]3$", "")), e.size / 1048576)
+  local src = active_pl and active_pl.tracks or all_tracks
+  if not active_pl and q == "" then
+    for _, pl in ipairs(playlists) do
+      files[#files + 1] = { is_pl = true, path = pl.path, name = pl.name }
+      items[#items + 1] = "[PL] " .. strip_ext(pl.name) .. "\t" .. ext_of(pl.name):upper()
     end
   end
-  if #items == 0 and #all_files > 0 then items[1] = "(no matching tracks)\t" end
+  for _, e in ipairs(src) do
+    local hay = (e.name .. " " .. (e.title or "") .. " " .. (e.artist or "") .. " " .. (e.album or "")):lower()
+    if q == "" or hay:find(q, 1, true) then
+      files[#files + 1] = e
+      local lbl = (e.artist and e.artist ~= "" and e.title and e.title ~= "")
+                  and (e.artist .. " - " .. e.title)
+                  or (e.title and e.title ~= "" and e.title or strip_ext(e.name))
+      local rhs = e.size > 0 and string.format("%s %.1fM", e.ext:upper(), e.size / 1048576) or e.ext:upper()
+      items[#items + 1] = lbl .. "\t" .. rhs
+    end
+  end
+  if #items == 0 and #src > 0 then items[1] = "(no matching tracks)\t" end
   s.files = items
-  s.status = #all_files == 0 and "No .wav or .mp3 files yet: copy some into /home/music on the SD card"
-             or (q ~= "" and string.format("%d of %d tracks", #files, #all_files) or (#files .. " tracks"))
+  if active_pl then
+    s.status = string.format("%s: %d tracks (P for all)", active_pl.name, #files)
+  elseif #all_tracks == 0 and #playlists == 0 then
+    s.status = "No tracks yet: copy .flac/.mp3/.wav/.m3u8 into /music on the SD card"
+  else
+    s.status = q ~= "" and string.format("%d of %d tracks", #files, #all_tracks)
+               or string.format("%d tracks%s", #all_tracks, #playlists > 0 and (" · " .. #playlists .. " pl") or "")
+  end
+end
+
+local function scan_dir(dir, depth, seen)
+  if depth > 4 then return end
+  local ok, list = pcall(fs.list, dir)
+  if not ok or not list then return end
+  for _, e in ipairs(list) do
+    local full = dir .. "/" .. e.name
+    if e.dir then
+      if e.name:sub(1, 1) ~= "." then scan_dir(full, depth + 1, seen) end
+    else
+      local ext = ext_of(e.name)
+      if PL_EXT[ext] and not seen[full] then
+        seen[full] = true
+        playlists[#playlists + 1] = { path = full, name = e.name }
+      elseif AUDIO_EXT[ext] and not seen[full] then
+        seen[full] = true
+        local t = { path = full, name = e.name, size = e.size or 0, ext = ext }
+        if #all_tracks < 120 then
+          local tok, tg = pcall(audio.tags, full)
+          if tok and tg then
+            t.title, t.artist, t.album, t.year, t.track, t.genre = tg.title, tg.artist, tg.album, tg.year, tg.track, tg.genre
+          end
+        end
+        all_tracks[#all_tracks + 1] = t
+      end
+    end
+  end
 end
 
 local function scan()
-  local list = fs.list(DIR)
-  if not list then
-    fs.mkdir(DIR)
-    list = {}
+  all_tracks = {}
+  playlists = {}
+  active_pl = nil
+  local seen = {}
+  for _, root in ipairs(ROOTS) do
+    if root == "home:/music" and not fs.exists(root) then pcall(fs.mkdir, root) end
+    scan_dir(root, 0, seen)
   end
-  all_files = {}
-  for _, e in ipairs(list) do
-    local nl = e.name:lower()
-    if not e.dir and (nl:match("%.wav$") or nl:match("%.mp3$")) then
-      all_files[#all_files + 1] = e
-    end
-  end
-  table.sort(all_files, function(a, b) return a.name:lower() < b.name:lower() end)
+  table.sort(playlists, function(a, b) return a.name:lower() < b.name:lower() end)
+  table.sort(all_tracks, function(a, b) return a.path:lower() < b.path:lower() end)
+  update_mode_text()
   apply_filter()
 end
 
@@ -141,10 +250,14 @@ local function draw(c, w, h)
   local shown = title
   if #shown > 38 then shown = shown:sub(1, 36) .. "…" end
   c:text(tx, ty + 28, shown, name and "text" or "dim", "title")
+  if artist_album ~= "" then
+    local aa = #artist_album > 48 and (artist_album:sub(1, 46) .. "…") or artist_album
+    c:text(tx, ty + 62, aa, "text", "small")
+  end
   local sub = ducked and "Ducked while alert plays"
               or (stream and ((route == "headphones" and "Headphones" or "Speaker") ..
                               (track_meta ~= "" and (" · " .. track_meta) or "")) or s.mode)
-  c:text(tx, ty + 70, sub, "dim", "small")
+  c:text(tx, ty + (artist_album ~= "" and 84 or 70), sub, "dim", "small")
   -- progress
   local by = wide and ay + size - 60 or ty + 100
   local frac = dur > 0 and min(1, pos / dur) or 0
@@ -198,17 +311,31 @@ end
 
 local play
 
+local function first_track_idx()
+  for i, e in ipairs(files) do if not e.is_pl then return i end end
+  return nil
+end
+
 local function pick_next(delta)
-  if #files == 0 then return nil end
-  if rep_mode == "one" and delta == 0 then return cur end
-  if shuffle and #files > 1 then
-    local n = math.random(1, #files)
-    if n == cur then n = (n % #files) + 1 end
-    return n
+  local first = first_track_idx()
+  if not first then return nil end
+  if rep_mode == "one" and delta == 0 and cur and files[cur] and not files[cur].is_pl then return cur end
+  if shuffle then
+    local pool = {}
+    for i, e in ipairs(files) do if not e.is_pl and i ~= cur then pool[#pool + 1] = i end end
+    if #pool > 0 then return pool[math.random(1, #pool)] end
+    return cur
   end
-  local nxt = (cur or 0) + (delta == 0 and 1 or delta)
-  if nxt > #files then return rep_mode == "all" and 1 or nil end
-  if nxt < 1 then return rep_mode == "all" and #files or 1 end
+  local step = (delta == 0) and 1 or delta
+  local nxt = (cur or (first - 1)) + step
+  while nxt >= 1 and nxt <= #files and files[nxt].is_pl do nxt = nxt + step end
+  if nxt > #files then return rep_mode == "all" and first or nil end
+  if nxt < 1 then
+    if rep_mode == "all" then
+      for i = #files, 1, -1 do if not files[i].is_pl then return i end end
+    end
+    return nil
+  end
   return nxt
 end
 
@@ -230,25 +357,49 @@ local function on_event(what)
 end
 
 play = function(i)
-  if not files[i] then return end
+  local entry = files[i]
+  if not entry then return end
+  if entry.is_pl then
+    load_playlist(entry)
+    apply_filter()
+    local f1 = first_track_idx()
+    if f1 then play(f1) end
+    return
+  end
   if stream then stream:close() end
-  local full = DIR .. "/" .. files[i]
+  local full = entry.path
   local st, err = audio.play(full, { category = "media", on_event = on_event })
   if not st then
-    stream, cur, track_meta = nil, nil, ""
-    title = files[i]
+    stream, cur, track_meta, artist_album = nil, nil, "", ""
+    title = entry.name
     s.status = "Can't play: " .. err
     view:redraw()
     return
   end
   stream, cur = st, i
-  local is_mp3 = files[i]:lower():match("%.mp3$") ~= nil
-  title = (files[i]:gsub("%.[wW][aA][vV]$", ""):gsub("%.[mM][pP]3$", ""))
+  -- Lazy-load tags if not already fetched during scan (e.g. from playlist or >120 tracks)
+  if not entry.title and not entry.artist then
+    local tok, tg = pcall(audio.tags, full)
+    if tok and tg then
+      entry.title, entry.artist, entry.album, entry.year, entry.track, entry.genre =
+        tg.title, tg.artist, tg.album, tg.year, tg.track, tg.genre
+    end
+  end
+  local fmt = (entry.ext or ext_of(entry.name)):upper()
+  title = (entry.title and entry.title ~= "") and entry.title or strip_ext(entry.name)
+  local aa = {}
+  if entry.artist and entry.artist ~= "" then aa[#aa + 1] = entry.artist end
+  if entry.album and entry.album ~= "" then aa[#aa + 1] = entry.album end
+  if entry.year and entry.year ~= "" then aa[#aa + 1] = entry.year end
+  artist_album = table.concat(aa, " · ")
   local info = audio.info(full)
-  track_meta = info and string.format("%s · %.1f kHz %s", is_mp3 and "MP3" or "WAV", info.rate / 1000, info.channels == 2 and "stereo" or "mono") or ""
+  local meta_parts = { fmt }
+  if info then meta_parts[#meta_parts + 1] = string.format("%.1f kHz %s", info.rate / 1000, info.channels == 2 and "stereo" or "mono") end
+  if entry.genre and entry.genre ~= "" then meta_parts[#meta_parts + 1] = entry.genre end
+  track_meta = table.concat(meta_parts, " · ")
   s.status = ""
   if list_w then list_w:select(i) end
-  kv.set("last", files[i])
+  kv.set("last", full)
   poll()
   view:redraw()
   animate()
@@ -365,7 +516,19 @@ list_w = win:find("list")
 view = win:find("view")
 
 win:command{ id = "find", title = "Filter tracks", keys = "Ctrl+F", fn = function() win:find("search"):focus() end }
-win:command{ id = "rescan", title = "Rescan home:/music", keys = "Ctrl+R", fn = scan }
+win:command{ id = "playlists", title = "Cycle playlists / All tracks", keys = "p", fn = function()
+  if #playlists == 0 then ui.toast("No .m3u8 / .m3u playlists found", 1500); return end
+  if not active_pl then
+    load_playlist(playlists[1])
+  else
+    local idx = 0
+    for i, pl in ipairs(playlists) do if pl.path == active_pl.path then idx = i; break end end
+    if idx > 0 and idx < #playlists then load_playlist(playlists[idx + 1])
+    else active_pl = nil; update_mode_text(); ui.toast("All tracks", 1200) end
+  end
+  apply_filter()
+end }
+win:command{ id = "rescan", title = "Rescan sd:/music", keys = "Ctrl+R", fn = scan }
 win:command{ id = "vol_down", title = "Volume down", keys = "Ctrl+Down", fn = function() volume(-10) end }
 win:command{ id = "vol_up", title = "Volume up", keys = "Ctrl+Up", fn = function() volume(10) end }
 win:command{ id = "seek_back", title = "Seek back 10 s", keys = "Left", hidden = true, fn = function() seek(-10000) end }
@@ -382,7 +545,7 @@ update_mode_text()
 scan()
 local last = kv.get("last")
 for i, f in ipairs(files) do
-  if f == last and list_w then list_w:select(i) end
+  if f.path == last and list_w then list_w:select(i) end
 end
 poll()
 timer.every(1000, function()
