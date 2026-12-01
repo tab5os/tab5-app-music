@@ -1,10 +1,13 @@
-# Music: plays FLAC, MP3, WAV and M3U8/M3U/M4U playlists from sd:/music
-# (and home:/music) with ID3v1/v2, FLAC Vorbis Comment, and WAV INFO metadata.
+# Music: a FLAC / MP3 / WAV library player for sd:/music (and home:/music):
+# songs, albums, artists, M3U8/M3U/M4U playlists and a play queue, with album
+# art (embedded ID3 APIC / FLAC PICTURE, or cover.jpg / folder.jpg) as covers
+# and thumbnails.
 id          = "com.tab5os.music"
 name        = "Music"
-version     = "2.1.0"
+version     = "3.0.0"
+api         = 4                       # ui.picture + c:image, ranged tb.fs.read (level 4)
 entry       = "main.lua"
-memory_mb   = 3
+memory_mb   = 8                       # tag cache and indexes (~2.5 KB a track)
 permissions = ["storage:music", "files"]
 background  = true                    # keeps advancing to the next track off screen
 
@@ -15,3 +18,7 @@ title = "Music: rescan sd:/music"
 [[commands]]
 id    = "toggle"
 title = "Music: play / pause"
+
+[[handlers]]
+ext   = ["mp3", "flac", "wav", "m3u", "m3u8", "m4u"]
+title = "Play"
