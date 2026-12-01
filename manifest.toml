@@ -4,7 +4,7 @@
 # and thumbnails.
 id          = "com.tab5os.music"
 name        = "Music"
-version     = "3.0.0"
+version     = "3.1.0"
 api         = 4                       # ui.picture + c:image, ranged tb.fs.read (level 4)
 entry       = "main.lua"
 memory_mb   = 8                       # tag cache and indexes (~2.5 KB a track)

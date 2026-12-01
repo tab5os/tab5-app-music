@@ -1,21 +1,19 @@
--- Music (v3.0): a keyboard-first FLAC / MP3 / WAV player with a real library.
+-- Music (v3.1): a FLAC / MP3 / WAV library player drawn on one canvas.
 --
---  * Library tabs: Songs, Albums, Artists, Playlists (M3U8 / M3U / M4U) and the
---    play Queue; Enter opens an album, artist or playlist, "← Back" (or
---    Backspace) returns. Ctrl+F filters whatever is listed.
+--  * Sidebar sections (Ctrl+1-5): Albums and Artists as cover grids, Songs as
+--    rows with thumbnails, Playlists (M3U8 / M3U / M4U) as mosaics, and the
+--    play Queue. Albums, artists and playlists open to a page with big art and
+--    Play / Shuffle / Queue buttons.
+--  * Touch: tap, drag to scroll (with fling). Keyboard: arrows move the
+--    selection, Enter opens or plays, Esc / Bksp go back, typing searches the
+--    current page, Space plays / pauses; Ctrl shortcuts for the rest.
 --  * Album art: embedded pictures (ID3v2 APIC / PIC, FLAC PICTURE) or a
---    cover.jpg / folder.jpg / front.jpg next to the tracks, drawn on the canvas
---    as the big now-playing cover, album and artist art, and thumbnails
---    (ui.picture + c:image; API level 4). Tracks without art get a generated
---    cover.
---  * A play queue built from where you started playing (album, artist,
---    playlist, songs), with Play next (N), Add to queue (A), Remove (X),
---    shuffle (H), repeat off / all / one (L), sleep timer (T), seek, volume.
---  * Tags and art locations are cached in data:/library.v3, so a rescan only
---    reads new or changed files; the queue survives restarts.
--- Wide windows: the library beside a canvas that previews the selected album /
--- artist / playlist (or shows Now playing) with a mini player. Narrow panes:
--- a compact player above the library. Overlay corners: just the player.
+--    cover.jpg / folder.jpg / front.jpg next to the tracks (ui.picture +
+--    c:image, API level 4). Tracks without art get a generated cover.
+--  * A player bar along the bottom and a full Now playing view; queue with
+--    Play next (Ctrl+N), Add to queue (Ctrl+E), shuffle, repeat, sleep timer.
+--  * Tags and art locations are cached in data:/library.v3; the queue
+--    survives restarts.
 local ui    = require "tb.ui"
 local audio = require "tb.audio"
 local fs    = require "tb.fs"
@@ -29,9 +27,7 @@ local CACHE = "data:/library.v3"
 local QUEUE_FILE = "data:/queue.v3"
 local PLAY = "\u{F04B}"          -- LVGL symbols in the body / small fonts
 local SHUF = "\u{F074}"
-local BACK = "\u{2190}"
 
-local s = ui.state{ rows = {}, status = "" }
 
 -- ---- small helpers -------------------------------------------------------------------------
 
@@ -462,10 +458,12 @@ end
 
 -- ---- pictures (decoded art, by source and size) ---------------------------------------------
 
-local pics, pic_n, pic_q, pic_busy = {}, 0, {}, false
 local frame_no = 0
-local PIC_MAX = 72
 local view, redraw          -- forward
+local get_pic
+do
+local pics, pic_n, pic_q, pic_busy = {}, 0, {}, false
+local PIC_MAX = 96
 
 local function evict()
   if pic_n <= PIC_MAX then return end
@@ -486,7 +484,13 @@ local function pump()
   if pic_busy or #pic_q == 0 then return end
   pic_busy = true
   timer.after(0, function()
+    -- Skip jobs for art that has scrolled away since (it is asked for again if it comes back).
     local job = table.remove(pic_q, 1)
+    while job and not job.prio and pics[job.key] and pics[job.key].used < frame_no - 1 do
+      pics[job.key] = nil
+      pic_n = pic_n - 1
+      job = table.remove(pic_q, 1)
+    end
     local e = job and pics[job.key]
     if e then
       local ok, pic = pcall(ui.picture, job.src[1], { width = job.size, height = job.size, crop = true,
@@ -506,7 +510,7 @@ local function pump()
 end
 
 -- The picture for src at size (square, cropped), or nil while it loads (or failed).
-local function get_pic(src, size, prio)
+get_pic = function(src, size, prio)
   if not src then return nil end
   size = floor(size)
   local key = src[1] .. "#" .. (src[2] or 0) .. "@" .. size
@@ -522,11 +526,11 @@ local function get_pic(src, size, prio)
   pump()
   return nil
 end
+end
 
 -- ---- generated covers (no art) ---------------------------------------------------------------
 
 local HUES = { "#ff6b8b", "#ffb547", "#7ee081", "#4cc2ff", "#b68cff", "#5ce1e6", "#ff9f5a", "#ffd166" }
-local covers, cover_n = {}, 0
 
 local function hash(str)
   local h = 5381
@@ -534,7 +538,10 @@ local function hash(str)
   return h
 end
 
-local function gen_cover(c, name, size)
+local gen_cover
+do
+local covers, cover_n = {}, 0
+gen_cover = function(c, name, size)
   size = floor(size)
   local key = name .. "@" .. size
   if covers[key] then return covers[key] end
@@ -565,24 +572,25 @@ local function gen_cover(c, name, size)
   covers[key] = rec
   return rec
 end
+end
 
 -- Art at x, y (size px): the picture if it's decoded, else a generated cover.
-local function draw_art(c, src, name, x, y, size, prio)
+local function draw_art(c, src, name, x, y, size, prio, radius)
   size = floor(size)
-  local r = max(6, size // 18)
+  local r = radius or max(6, size // 18)
   local pic = get_pic(src, size, prio)
   if pic then c:image(pic, x, y, r) else c:sprite(gen_cover(c, name or "?", size), x, y) end
 end
 
--- An empty cover: a note drawn from primitives (theme colours only).
-local function empty_cover(c, x, y, size)
-  local r = max(8, size // 18)
-  c:fill_rect(x, y, size, size, "surface", r)
-  local u = size / 100
-  local hx, hy = x + 44 * u, y + 66 * u
-  c:fill_circle(hx, hy, 11 * u, "border")
-  c:fill_rect(hx + 8 * u, y + 28 * u, max(2, 5 * u), 38 * u, "border")
-  c:fill_rect(hx + 8 * u, y + 28 * u, 20 * u, max(2, 5 * u), "border")
+-- A round artist picture: their first album's art, else their initial on a colour.
+local function draw_avatar(c, src, name, x, y, size, prio)
+  size = floor(size)
+  local pic = get_pic(src, size, prio)
+  if pic then c:image(pic, x, y, size // 2); return end
+  local h = hash(name or "?")
+  c:fill_circle(x + size / 2, y + size / 2, size / 2, HUES[h % #HUES + 1])
+  local initial = (name or "?"):match("^[%z\1-\127\194-\244][\128-\191]*") or "?"
+  c:text(x + size / 2, y + size / 2, initial:upper(), "#ffffff", "title", "cm")
 end
 
 -- ---- playback state & queue --------------------------------------------------------------------
@@ -639,170 +647,12 @@ local function load_queue()
   queue_name = lines[2] or ""
 end
 
--- ---- views (what the list shows) -------------------------------------------------------------
-
-local TABS = { "songs", "albums", "artists", "playlists", "queue" }
-local TAB_LABEL = { songs = "Songs", albums = "Albums", artists = "Artists", playlists = "Playlists", queue = "Queue" }
-local TAB_SHORT = { songs = "Songs", albums = "Albums", artists = "Artists", playlists = "Lists", queue = "Queue" }
-local tab = kv.get("tab", "albums")
-if not TAB_LABEL[tab] then tab = "albums" end
-local stack = {}          -- drill-downs: { kind = "album"|"artist"|"artist_songs"|"playlist", ref, sel }
-local rows = {}           -- the list's rows: { kind, ref, label }
-local filter_q = ""
-local list_w, list_a, list_b, field_a, field_b
-local compact
-local pinned_now = false  -- the canvas shows Now playing even while browsing
-
-local function top() return stack[#stack] end
-
-local function track_row_label(t, numbered, show_album)
-  local title = nz(t.title) or t.pl_title or strip_ext(t.name)
-  local lead = (cur_t == t and stream) and (PLAY .. "  ") or ""
-  if numbered and t.num then lead = lead .. t.num .. ".  " end
-  local rhs = nz(t.artist) or t.pl_artist or ""
-  if show_album and t.album_ref and t.album_ref.name ~= "Unknown album" then
-    rhs = rhs ~= "" and (rhs .. " · " .. t.album_ref.name) or t.album_ref.name
-  end
-  return lead .. title .. "\t" .. rhs
-end
-
-local function context_tracks(e)
-  if e.kind == "album" then return e.ref.tracks
-  elseif e.kind == "artist" or e.kind == "artist_songs" then return e.ref.tracks
-  elseif e.kind == "playlist" then return load_playlist(e.ref) end
-  return {}
-end
-
-local function context_name(e)
-  if e.kind == "album" then return e.ref.name
-  elseif e.kind == "artist" or e.kind == "artist_songs" then return e.ref.name
-  elseif e.kind == "playlist" then return e.ref.name end
-  return ""
-end
-
-local update_status       -- forward
-
-local function build_rows()
-  local q = filter_q:lower()
-  local function match(...)
-    if q == "" then return true end
-    for i = 1, select("#", ...) do
-      local v = select(i, ...)
-      if v and v:lower():find(q, 1, true) then return true end
-    end
-    return false
-  end
-  local out = {}
-  local function add(kind, ref, label) out[#out + 1] = { kind = kind, ref = ref, label = label } end
-  local e = top()
-  if e then
-    local parent = #stack > 1 and context_name(stack[#stack - 1]) or TAB_LABEL[tab]
-    add("back", nil, BACK .. "  " .. parent .. "\t")
-    local list = context_tracks(e)
-    if e.kind == "artist" then
-      add("play", e, PLAY .. "  Play all\t" .. plural(#list, "song"))
-      add("shuffle", e, SHUF .. "  Shuffle\t")
-      for _, a in ipairs(e.ref.albums) do
-        if match(a.name, a.year) then add("album", a, a.name .. "\t" .. (a.year and (a.year .. " · ") or "") .. plural(#a.tracks, "song")) end
-      end
-      add("artist_songs", e.ref, "All songs\t" .. plural(#list, "song"))
-    else
-      if #list > 0 then
-        add("play", e, PLAY .. "  Play\t" .. plural(#list, "song"))
-        add("shuffle", e, SHUF .. "  Shuffle\t")
-      end
-      for i, t in ipairs(list) do
-        if match(t.title, t.artist, t.name, t.pl_title) then
-          out[#out + 1] = { kind = "track", ref = t, ctx = e, idx = i,
-                            label = track_row_label(t, e.kind == "album", e.kind ~= "album") }
-        end
-      end
-    end
-  elseif tab == "songs" then
-    local list = songs
-    for i, t in ipairs(list) do
-      if match(t.title, t.artist, t.album, t.name) then
-        out[#out + 1] = { kind = "track", ref = t, ctx = { kind = "songs", list = list }, idx = i,
-                          label = track_row_label(t, false, true) }
-      end
-    end
-  elseif tab == "albums" then
-    for _, a in ipairs(albums) do
-      if match(a.name, a.artist, a.year) then add("album", a, a.name .. "\t" .. (a.artist or "")) end
-    end
-  elseif tab == "artists" then
-    for _, ar in ipairs(artists) do
-      if match(ar.name) then
-        add("artist", ar, ar.name .. "\t" .. (#ar.albums > 1 and (plural(#ar.albums, "album") .. " · ") or "")
-            .. plural(#ar.tracks, "song"))
-      end
-    end
-  elseif tab == "playlists" then
-    for _, pl in ipairs(playlists) do
-      if match(pl.name) then add("playlist", pl, pl.name .. "\t" .. (pl.tracks and plural(#pl.tracks, "song") or "")) end
-    end
-  elseif tab == "queue" then
-    for i, t in ipairs(queue) do
-      if match(t.title, t.artist, t.name) then
-        local lbl = track_row_label(t, false, false)
-        if i == qpos and not stream then lbl = "•  " .. lbl end
-        out[#out + 1] = { kind = "qtrack", ref = t, idx = i, label = lbl }
-      end
-    end
-  end
-  rows = out
-  local items = {}
-  for i, r in ipairs(out) do items[i] = r.label end
-  s.rows = items
-  update_status()
-end
-
--- The filter's hint names what is listed (the tabs stay short to fit).
-local function sync_tabs()
-  local e = stack[#stack]
-  local what = e and context_name(e) or TAB_LABEL[tab]:lower()
-  local hint = "Filter " .. what .. " (Ctrl+F)"
-  for _, f in ipairs({ field_a, field_b }) do
-    if f and f._hint ~= hint then f._hint = hint; f:set_placeholder(hint) end
-  end
-end
-
--- Rebuild the list keeping the selection on the same thing.
-local function refresh_rows(keep)
-  local sel = list_w and list_w:selected()
-  local was = sel and rows[sel]
-  build_rows()
-  sync_tabs()
-  if not list_w then return end
-  local idx
-  if keep ~= false and was then
-    for i, r in ipairs(rows) do
-      if r.ref == was.ref and r.kind == was.kind then idx = i; break end
-    end
-  end
-  if not idx and type(keep) == "number" then idx = keep end
-  if idx and rows[idx] then list_w:select(idx) end
-end
-
-update_status = function()
-  if scanning and not scanned then s.status = "Scanning the library…"; return end
-  local e = top()
-  local where
-  if e then
-    local n = #context_tracks(e)
-    where = context_name(e) .. " · " .. plural(n, "song")
-  elseif tab == "songs" then where = plural(#tracks, "song")
-  elseif tab == "albums" then where = plural(#albums, "album")
-  elseif tab == "artists" then where = plural(#artists, "artist")
-  elseif tab == "playlists" then where = plural(#playlists, "playlist")
-  else where = #queue > 0 and (plural(#queue, "song") .. " queued" .. (queue_name ~= "" and (" from " .. queue_name) or ""))
-               or "The queue is empty" end
-  if filter_q ~= "" then where = where .. " · filter \"" .. filter_q .. "\"" end
-  if tag_left > 0 then where = where .. " · reading tags (" .. tag_left .. " left)" end
-  s.status = where
-end
 
 -- ---- playback ------------------------------------------------------------------------------------
+
+local qver = 0                  -- bumps when the queue or the playing track changes
+local anim_tick                 -- forward: starts the canvas animation (fling)
+local activate_selected         -- forward: Space with nothing queued plays the selection
 
 local function poll()
   vol, route = audio.volume(), audio.route()
@@ -814,30 +664,21 @@ local function poll()
   end
 end
 
-local function animate()
-  if not view or view:animating() then return end
-  view:animate(function(c, dt)
-    if not stream then return false end
-    poll()
-    if state ~= "playing" then return false end
-    beat = beat + dt * 3
-  end)
-end
-
 local function refresh()
   poll()
   redraw()
-  if state == "playing" then animate() end
 end
+
+local function changed() qver = qver + 1 end
 
 local function stop()
   if stream then stream:close() end
   stream, play_err, dur = nil, nil, 0
-  refresh_rows()
+  changed()
   refresh()
 end
 
-local play_at, activate, row_tracks      -- forward
+local play_at        -- forward
 
 local function on_event(what)
   if what == "ended" then
@@ -849,15 +690,13 @@ local function on_event(what)
       return
     end
     stream = nil
-    refresh_rows()
+    changed()
   elseif what == "error" then
     if stream then stream:close() end
     stream = nil
     play_err = "Read error while playing"
   elseif what == "paused" then
-    s.status = "Paused: another app is playing (Space resumes)"
-  elseif what == "unducked" then
-    update_status()
+    ui.toast("Paused: another app is playing", 2000)
   end
   refresh()
 end
@@ -884,13 +723,12 @@ play_at = function(i)
     stream, play_err = st, nil
     local parts = { t.ext:upper() }
     local info = audio.info(t.path)
-    if info then parts[#parts + 1] = string.format("%.1f kHz %s", info.rate / 1000, info.channels == 2 and "stereo" or "mono") end
-    if t.genre then parts[#parts + 1] = t.genre end
+    if info then parts[#parts + 1] = string.format("%.1f kHz", info.rate / 1000) end
     track_meta = table.concat(parts, " · ")
   end
   kv.set("last", t.path)
   save_queue()
-  refresh_rows()
+  changed()
   refresh()
 end
 
@@ -900,9 +738,9 @@ local function play_list(list, start, name, shuffle_it)
   queue_orig = {}
   for i, t in ipairs(list) do queue_orig[i] = t end
   queue_name = name or ""
-  if shuffle_it and not shuffle then
-    shuffle = true
-    kv.set("shuffle", true)
+  if shuffle_it ~= nil then
+    shuffle = shuffle_it and true or false
+    kv.set("shuffle", shuffle)
   end
   if shuffle then
     queue = shuffled(queue_orig, start and list[start] or nil)
@@ -922,17 +760,8 @@ local function toggle()
     else play_at(qpos) end
   elseif #queue > 0 then
     play_at(max(1, qpos))
-  else
-    -- Nothing queued: play what is selected (or everything).
-    local i = list_w and list_w:selected()
-    local r = i and rows[i]
-    if r and r.kind ~= "back" then
-      if r.kind == "track" or r.kind == "play" or r.kind == "shuffle" then activate(i)
-      else
-        local list = row_tracks(r)
-        play_list(list, 1, r.ref and r.ref.name)
-      end
-    elseif #tracks > 0 then play_list(tracks, 1, "Songs") end
+  elseif not activate_selected() and #songs > 0 then
+    play_list(songs, 1, "Songs")
   end
   refresh()
 end
@@ -984,8 +813,8 @@ local function toggle_shuffle()
     end
   end
   save_queue()
-  ui.toast(shuffle and "Shuffle on" or "Shuffle off", 1200)
-  refresh_rows()
+  changed()
+  ui.toast(shuffle and "Shuffle on" or "Shuffle off", 1000)
   redraw()
 end
 
@@ -994,7 +823,7 @@ local function cycle_repeat()
     if m == rep_mode then rep_mode = rep_modes[i % #rep_modes + 1]; break end
   end
   kv.set("repeat", rep_mode)
-  ui.toast(rep_mode == "off" and "Repeat off" or rep_mode == "all" and "Repeat all" or "Repeat one", 1200)
+  ui.toast(rep_mode == "off" and "Repeat off" or rep_mode == "all" and "Repeat all" or "Repeat one", 1000)
   redraw()
 end
 
@@ -1004,29 +833,17 @@ local function cycle_sleep()
     if m == sleep_min then sleep_min = opts[i % #opts + 1]; break end
   end
   sleep_ends = sleep_min > 0 and (timer.now() + sleep_min * 60000) or 0
-  ui.toast(sleep_min > 0 and ("Sleep timer: " .. sleep_min .. " min") or "Sleep timer off", 1400)
+  ui.toast(sleep_min > 0 and ("Sleep timer: " .. sleep_min .. " min") or "Sleep timer off", 1200)
   redraw()
 end
 
 local function sleep_left() return max(0, (sleep_ends - timer.now()) // 60000 + 1) end
-
--- The tracks a row stands for (a track, or everything in an album / artist / playlist).
-row_tracks = function(r)
-  if not r then return {} end
-  if r.kind == "track" or r.kind == "qtrack" then return { r.ref } end
-  if r.kind == "album" then return r.ref.tracks end
-  if r.kind == "artist" or r.kind == "artist_songs" then return r.ref.tracks end
-  if r.kind == "playlist" then return load_playlist(r.ref) end
-  if r.kind == "play" or r.kind == "shuffle" then return context_tracks(r.ref) end
-  return {}
-end
 
 local function enqueue(list, next_up)
   if #list == 0 then return end
   if #queue == 0 then
     queue, queue_orig, qpos, queue_name = {}, {}, 1, "Queue"
     for i, t in ipairs(list) do queue[i] = t; queue_orig[i] = t end
-    save_queue()
     ui.toast(plural(#list, "song") .. " queued", 1200)
     play_at(1)
     return
@@ -1037,8 +854,9 @@ local function enqueue(list, next_up)
     queue_orig[#queue_orig + 1] = t
   end
   save_queue()
+  changed()
   ui.toast((next_up and "Playing next: " or "Added to queue: ") .. plural(#list, "song"), 1200)
-  refresh_rows()
+  redraw()
 end
 
 local function remove_from_queue(i)
@@ -1050,526 +868,1134 @@ local function remove_from_queue(i)
   elseif i == qpos then
     if stream then stream:close(); stream = nil end
     qpos = min(qpos, #queue)
+    cur_t = queue[qpos]
   end
-  if #queue == 0 then qpos, queue_name = 0, "" end
+  if #queue == 0 then qpos, queue_name, cur_t = 0, "", nil end
   save_queue()
-  refresh_rows(i)
+  changed()
   refresh()
 end
 
--- ---- navigation ------------------------------------------------------------------------------
+-- ---- layout state ------------------------------------------------------------------------------
+--
+-- The OS layout: a left sidebar (sections with their keys, and the player),
+-- a dense list pane, and a detail pane for the selected album / artist /
+-- playlist (or Now playing). Left / Right move the focus between panes; the
+-- focused item always shows the accent. In a narrow pane the sidebar is an
+-- icon rail and the detail replaces the list until Esc.
 
-local function set_filter(q)
-  filter_q = q or ""
-  if field_a:text() ~= filter_q then field_a:set_text(filter_q) end
-  if field_b:text() ~= filter_q then field_b:set_text(filter_q) end
-end
+local SECTIONS = { "albums", "artists", "songs", "playlists", "queue" }
+local SEC_LABEL = { albums = "Albums", artists = "Artists", songs = "Songs", playlists = "Playlists", queue = "Queue" }
+local SEC_ICON = { albums = "\u{F03E}", songs = "\u{F001}", playlists = "\u{F00B}", queue = "\u{F0C9}" }
+local section = kv.get("section", "albums")
+if not SEC_LABEL[section] then section = "albums" end
+local lists = {}
+for _, n in ipairs(SECTIONS) do lists[n] = { scroll = 0, sel = 1 } end
+local query = ""                -- filters the list pane (typed)
+local focus = "list"            -- "nav" | "list" | "detail"
+local pinned_now = false        -- the detail shows Now playing whatever is selected
+local opened = false            -- narrow: the detail replaces the list
+local detail = { key = nil, scroll = 0 }
+local libver = 0
+local W, H, mode = 0, 0, "wide"
+local G = {}
 
-local function push(kind, ref)
-  local sel = list_w and list_w:selected() or 1
-  if #stack > 0 then stack[#stack].sel = sel else stack.root_sel = sel end
-  stack[#stack + 1] = { kind = kind, ref = ref }
-  pinned_now = false
-  set_filter("")
-  build_rows()
-  sync_tabs()
-  if list_w then list_w:select(min(#rows, 2)) end
-  redraw()
-end
+local ROW_H = 60                -- list rows (4 dp steps)
+local TRACK_H = 48              -- detail track rows
+local HEAD_H = 52               -- the list pane's title row
 
-local function pop()
-  if #stack == 0 then return end
-  stack[#stack] = nil
-  local sel = #stack > 0 and stack[#stack].sel or stack.root_sel
-  set_filter("")
-  build_rows()
-  sync_tabs()
-  if list_w and sel and rows[sel] then list_w:select(sel) end
-  redraw()
-end
-
-local function set_tab(name)
-  stack = {}
-  tab = name
-  kv.set("tab", name)
-  pinned_now = false
-  set_filter("")
-  build_rows()
-  sync_tabs()
-  if list_w then
-    local sel = 1
-    if name == "queue" and qpos > 0 then sel = qpos end
-    if rows[sel] then list_w:select(sel) end
-    if compact ~= "mini" then list_w:focus() end
+local function geom()
+  local g = G
+  if mode == "wide" then
+    g.nav_w = 264
+    g.bar = 0
+    g.player_h = 200
+    g.lx = g.nav_w
+    g.lw = max(340, min(440, floor((W - g.nav_w) * 0.42)))
+    g.dx = g.lx + g.lw
+    g.dw = W - g.dx
+    g.dy, g.dh = 0, H
+  else
+    g.nav_w = 64
+    g.bar = 64
+    g.player_h = 0
+    g.lx = g.nav_w
+    g.lw = W - g.nav_w
+    g.dx, g.dw = g.nav_w, W - g.nav_w
+    g.dy, g.dh = HEAD_H, H - HEAD_H - g.bar
   end
+  g.ly = HEAD_H
+  g.lh = H - HEAD_H - g.bar
+  g.dpad = mode == "wide" and 24 or 16
+  g.dinner = g.dw - 2 * g.dpad
+  return g
+end
+
+local function lower_has(q, ...)
+  for i = 1, select("#", ...) do
+    local v = select(i, ...)
+    if v and v:lower():find(q, 1, true) then return true end
+  end
+  return false
+end
+
+local list_cache = {}
+-- The list pane's entries for the current section and filter.
+local function entries()
+  local key = section .. "|" .. query .. "|" .. libver .. "|" .. (section == "queue" and qver or 0)
+  if list_cache.key == key then return list_cache.list end
+  local src
+  if section == "albums" then src = albums
+  elseif section == "artists" then src = artists
+  elseif section == "songs" then src = songs
+  elseif section == "playlists" then src = playlists
+  else src = queue end
+  local out = src
+  if query ~= "" then
+    local q = query:lower()
+    out = {}
+    for i, x in ipairs(src) do
+      local ok
+      if section == "albums" then ok = lower_has(q, x.name, x.artist, x.year)
+      elseif section == "artists" or section == "playlists" then ok = lower_has(q, x.name)
+      else ok = lower_has(q, x.title, x.artist, x.album, x.name, x.pl_title) end
+      if ok then out[#out + 1] = section == "queue" and { t = x, qi = i } or x end
+    end
+  elseif section == "queue" then
+    out = {}
+    for i, x in ipairs(src) do out[i] = { t = x, qi = i } end
+  end
+  list_cache.key, list_cache.list = key, out
+  return out
+end
+
+local function cur_entry()
+  local l = entries()
+  local st = lists[section]
+  if st.sel > #l then st.sel = #l end
+  if st.sel < 1 then st.sel = 1 end
+  return l[st.sel], st.sel
+end
+
+-- What the detail pane shows: kind, ref, the track to mark.
+local function detail_target()
+  if pinned_now or section == "queue" then return "now" end
+  local e = cur_entry()
+  if not e then return "now" end
+  if section == "albums" then return "album", e end
+  if section == "artists" then return "artist", e end
+  if section == "playlists" then return "playlist", e end
+  if section == "songs" then
+    if e.album_ref then return "album", e.album_ref, e end
+    return "now"
+  end
+  return "now"
+end
+
+-- ---- the detail pane's content -------------------------------------------------------------------
+
+local build_detail, hero_geom, HERO_BTNS
+local function dcount(b)
+  if b.type == "hero" then return #hero_geom(b) end
+  if b.type == "rows" then return #b.list end
+  return 0
+end
+
+HERO_BTNS = { { "Play", "Enter" }, { "Shuffle", nil }, { "Queue", "Ctrl+E" } }
+local function hero_size() return floor(max(112, min(176, G.dinner * 0.3))) end
+
+local function btn_w(bt) return ui.text_width(bt[1], "small") + 32 + (bt[2] and (ui.text_width(bt[2], "small") + 16) or 0) end
+
+-- The buttons sit beside the art when they fit, else in a row under it.
+local function hero_wraps()
+  local total = -8
+  for _, bt in ipairs(HERO_BTNS) do total = total + btn_w(bt) + 8 end
+  return total > G.dinner - hero_size() - 24
+end
+
+local function hero_h() return hero_size() + 24 + (hero_wraps() and 56 or 0) end
+
+hero_geom = function(b)
+  local size = hero_size()
+  local tx = size + 24
+  local wraps = hero_wraps()
+  local x, by = wraps and 0 or tx, wraps and (b.y + size + 16) or (b.y + size - 40)
+  local boxes = {}
+  for i, bt in ipairs(HERO_BTNS) do
+    local w = btn_w(bt)
+    if x + w > G.dinner then break end
+    boxes[i] = { x, by, w, 40 }
+    x = x + w + 8
+  end
+  return boxes, size, tx
+end
+
+build_detail = function(kind, ref)
+  local key = kind .. tostring(ref) .. "|" .. G.dinner .. "|" .. libver .. "|" .. (kind == "playlist" and qver or 0)
+  if detail.lay and detail.lay_key == key then return detail.lay end
+  local L = { blocks = {} }
+  local y = 20
+  local function add(b) b.y = y; L.blocks[#L.blocks + 1] = b; y = y + b.h end
+  add({ type = "hero", h = hero_h() })
+  if kind == "album" then
+    add({ type = "rows", kind = "track", list = ref.tracks, ctx = ref.tracks, ctx_name = ref.name, numbered = true,
+          album_artist = ref.artist, row_h = TRACK_H, h = #ref.tracks * TRACK_H })
+  elseif kind == "artist" then
+    add({ type = "label", text = "ALBUMS", h = 36 })
+    add({ type = "rows", kind = "album", list = ref.albums, row_h = ROW_H, h = #ref.albums * ROW_H })
+    add({ type = "label", text = "SONGS", h = 44 })
+    add({ type = "rows", kind = "track", list = ref.tracks, ctx = ref.tracks, ctx_name = ref.name, thumbs = true,
+          row_h = ROW_H, h = #ref.tracks * ROW_H })
+  elseif kind == "playlist" then
+    local tl = load_playlist(ref)
+    add({ type = "rows", kind = "track", list = tl, ctx = tl, ctx_name = ref.name, thumbs = true,
+          row_h = ROW_H, h = #tl * ROW_H })
+  end
+  L.h = y + 16
+  detail.lay, detail.lay_key = L, key
+  return L
+end
+
+local function detail_rect(b, i)
+  if b.type == "rows" then return 0, b.y + (i - 1) * b.row_h, G.dinner, b.row_h end
+  if b.type == "hero" then
+    local r = hero_geom(b)[i]
+    if r then return r[1], r[2], r[3], r[4] end
+  end
+  return 0, b.y, G.dinner, b.h
+end
+
+local function view_h() return mode == "wide" and H or G.dh end
+
+local function clamp_detail(L)
+  detail.scroll = max(0, min(detail.scroll or 0, max(0, (L and L.h or 0) - view_h())))
+end
+
+local function clamp_list()
+  local st = lists[section]
+  st.scroll = max(0, min(st.scroll, max(0, #entries() * ROW_H - G.lh + 8)))
+end
+
+local function list_visible()
+  local st = lists[section]
+  local y = (st.sel - 1) * ROW_H
+  if y < st.scroll then st.scroll = y end
+  if y + ROW_H > st.scroll + G.lh then st.scroll = y + ROW_H - G.lh end
+  clamp_list()
+end
+
+local function detail_visible(L)
+  local s = detail.sel
+  local b = s and L.blocks[s.b]
+  if not b then return end
+  local _, y, _, h = detail_rect(b, s.i)
+  if b.type == "hero" then y, h = 0, b.y + b.h end
+  local top = mode == "wide" and 0 or 0
+  if y - 8 < detail.scroll + top then detail.scroll = y - 8 end
+  if y + h + 8 > detail.scroll + view_h() then detail.scroll = y + h + 8 - view_h() end
+  clamp_detail(L)
+end
+
+-- Make the detail follow the selection: a new target starts at the top.
+local function sync_detail()
+  local kind, ref, mark = detail_target()
+  local key = kind .. tostring(ref)
+  if detail.key ~= key then
+    detail = { key = key, kind = kind, ref = ref, scroll = 0 }
+  end
+  detail.mark = mark
+  return kind, ref
+end
+
+-- ---- navigation ----------------------------------------------------------------------------------
+
+local function set_section(name)
+  if name ~= section then
+    section = name
+    kv.set("section", name)
+    query = ""
+  end
+  pinned_now, opened = false, false
+  if name == "queue" and qpos > 0 then lists.queue.sel = qpos; list_visible() end
   redraw()
 end
 
-activate = function(i)
-  local r = rows[i]
-  if not r then return end
-  if r.kind == "back" then pop()
-  elseif r.kind == "album" or r.kind == "artist" or r.kind == "playlist" or r.kind == "artist_songs" then
-    if r.kind == "playlist" then load_playlist(r.ref) end
-    push(r.kind, r.ref)
-  elseif r.kind == "play" or r.kind == "shuffle" then
-    local was = shuffle
-    if r.kind == "play" and shuffle then shuffle = false; kv.set("shuffle", false) end
-    play_list(context_tracks(r.ref), nil, context_name(r.ref), r.kind == "shuffle")
-    if r.kind == "play" and was then ui.toast("Shuffle off", 1000) end
-  elseif r.kind == "track" then
-    local list = r.ctx.list or context_tracks(r.ctx)
-    play_list(list, r.idx, r.ctx.list and "Songs" or context_name(r.ctx))
-  elseif r.kind == "qtrack" then
-    play_at(r.idx)
+local function select_list(i)
+  local l = entries()
+  if #l == 0 then return end
+  local st = lists[section]
+  st.sel = max(1, min(#l, i))
+  pinned_now = false
+  list_visible()
+  redraw()
+end
+
+local function index_of(list, t)
+  for i, o in ipairs(list) do if o == t then return i end end
+end
+
+local function show_album(a, t)
+  section = "albums"
+  kv.set("section", section)
+  query = ""
+  lists.albums.sel = index_of(albums, a) or 1
+  pinned_now = false
+  sync_detail()
+  if t then
+    local L = build_detail("album", a)
+    for bi, b in ipairs(L.blocks) do
+      if b.type == "rows" then
+        local i = index_of(b.list, t)
+        if i then detail.sel = { b = bi, i = i } end
+      end
+    end
+  end
+  list_visible()
+  redraw()
+end
+
+local function go_to_artist(name)
+  for i, ar in ipairs(artists) do
+    if ar.name == name then
+      section = "artists"
+      kv.set("section", section)
+      query = ""
+      lists.artists.sel = i
+      pinned_now = false
+      focus = "detail"
+      if mode ~= "wide" then opened = true end
+      list_visible()
+      redraw()
+      return
+    end
   end
 end
 
--- Show the playing track's album in the list.
 local function go_to_playing()
   local t = cur_t
   if not t or not t.album_ref then return end
-  stack, tab = {}, "albums"
-  push("album", t.album_ref)
-  for i, r in ipairs(rows) do
-    if r.ref == t then list_w:select(i); break end
-  end
+  show_album(t.album_ref, t)
+  focus = "detail"
+  if mode ~= "wide" then opened = true end
+  redraw()
 end
 
--- ---- drawing ---------------------------------------------------------------------------------
+local function open_detail()
+  focus = "detail"
+  if mode ~= "wide" then opened = true end
+  local kind, ref = sync_detail()
+  if kind ~= "now" and not detail.sel then
+    local L = build_detail(kind, ref)
+    detail.sel = { b = 1, i = 1 }
+    if detail.mark then
+      for bi, b in ipairs(L.blocks) do
+        if b.type == "rows" then
+          local i = index_of(b.list, detail.mark)
+          if i then detail.sel = { b = bi, i = i } end
+        end
+      end
+    end
+  end
+  redraw()
+end
 
-local draw, on_press
-do
+local function close_detail()
+  if mode ~= "wide" and (opened or pinned_now) then opened, pinned_now = false, false end
+  focus = "list"
+  redraw()
+end
+
+local function page_tracks(kind, ref)
+  if kind == "album" then return ref.tracks, ref.name end
+  if kind == "artist" then return ref.tracks, ref.name end
+  if kind == "playlist" then return load_playlist(ref), ref.name end
+  return {}, ""
+end
+
+-- Enter on a list entry plays it (an album, artist or playlist from its
+-- first song); Right / a second tap opens it in the detail pane.
+local function activate_entry(i)
+  local l = entries()
+  local e = l[i]
+  if not e then return end
+  lists[section].sel = i
+  if section == "songs" then
+    play_list(songs, index_of(songs, e) or 1, "Songs")
+  elseif section == "queue" then
+    play_at(e.qi)
+  else
+    local list, name = page_tracks(section:sub(1, -2), e)
+    play_list(list, 1, name)
+  end
+  redraw()
+end
+
+local function activate_detail(b, i)
+  if b.type == "hero" then
+    local list, name = page_tracks(detail.kind, detail.ref)
+    if i == 1 then play_list(list, 1, name, false)
+    elseif i == 2 then play_list(list, nil, name, true)
+    else enqueue(list, false) end
+  elseif b.type == "rows" then
+    local x = b.list[i]
+    if not x then return end
+    if b.kind == "album" then
+      show_album(x)
+      focus = "list"
+    else
+      play_list(b.ctx, index_of(b.ctx, x) or i, b.ctx_name)
+    end
+  end
+  redraw()
+end
+
+-- Detail arrows: rows by one, hero buttons side by side; Left from a row goes back to the list.
+local function detail_nav(dx, dy)
+  local kind, ref = sync_detail()
+  if kind == "now" then
+    if dx < 0 then close_detail() end
+    return
+  end
+  local L = build_detail(kind, ref)
+  local s = detail.sel
+  if not (s and L.blocks[s.b] and dcount(L.blocks[s.b]) >= s.i) then
+    detail.sel = { b = 1, i = 1 }
+    detail_visible(L)
+    redraw()
+    return
+  end
+  local b = L.blocks[s.b]
+  if b.type == "hero" then
+    if dx ~= 0 then
+      local i = s.i + dx
+      if i < 1 then close_detail(); return end
+      if i <= dcount(b) then s.i = i end
+    elseif dy > 0 then
+      for nb = s.b + 1, #L.blocks do if dcount(L.blocks[nb]) > 0 then s.b, s.i = nb, 1; break end end
+    end
+  else
+    if dx < 0 then close_detail(); return end
+    if dx > 0 then return end
+    local i = s.i + dy
+    if i >= 1 and i <= dcount(b) then s.i = i
+    else
+      local step = i < 1 and -1 or 1
+      local nb = s.b + step
+      while L.blocks[nb] and dcount(L.blocks[nb]) == 0 do nb = nb + step end
+      if L.blocks[nb] then s.b, s.i = nb, step > 0 and 1 or (L.blocks[nb].type == "hero" and 1 or dcount(L.blocks[nb])) end
+    end
+  end
+  detail_visible(L)
+  redraw()
+end
+
+-- The tracks the focused thing stands for (Play next / Add to queue).
+local function selected_tracks()
+  if focus == "detail" then
+    local kind, ref = sync_detail()
+    if kind == "now" then return {} end
+    local L = build_detail(kind, ref)
+    local s = detail.sel
+    local b = s and L.blocks[s.b]
+    if not b or b.type == "hero" then return (page_tracks(kind, ref)) end
+    local x = b.list and b.list[s.i]
+    if not x then return {} end
+    return b.kind == "album" and x.tracks or { x }
+  end
+  local e = cur_entry()
+  if not e then return {} end
+  if section == "songs" then return { e } end
+  if section == "queue" then return { e.t } end
+  if section == "playlists" then return load_playlist(e) end
+  return e.tracks or {}
+end
+
+activate_selected = function()
+  if focus == "detail" then
+    local kind, ref = sync_detail()
+    if kind == "now" then return false end
+    local L = build_detail(kind, ref)
+    local s = detail.sel
+    local b = s and L.blocks[s.b]
+    if not b then return false end
+    activate_detail(b, s.i)
+    return true
+  end
+  local e, i = cur_entry()
+  if not e then return false end
+  activate_entry(i)
+  return true
+end
+
+-- ---- drawing -------------------------------------------------------------------------------------
+
+local draw, on_press, on_drag, on_release, on_key
+;(function()    -- its own function: Lua allows 200 locals per function
 local hits, bar_box, vol_box = {}, nil, nil
+local scrub_ms
 
 local function hit(x, y, w, h, fn) hits[#hits + 1] = { x, y, w, h, fn } end
 
-local function chip(c, x, y, label, on, fn)
-  local w = ui.text_width(label, "small") + 28
-  if on then
-    c:fill_rect(x, y, w, 32, "accent", 16)
-    c:text(x + w / 2, y + 16, label, "on_accent", "small", "cm")
-  else
-    c:rect(x, y, w, 32, "border", 1, 16)
-    c:text(x + w / 2, y + 16, label, "dim", "small", "cm")
-  end
-  hit(x - 4, y - 8, w + 8, 48, fn)
-  return w
-end
-
--- The mode chips (keys H, L, T). Returns the row's width.
-local function chips(c, x, y, maxw)
-  local items = {
-    { "Shuffle", shuffle, toggle_shuffle },
-    { rep_mode == "one" and "Repeat one" or rep_mode == "all" and "Repeat all" or "Repeat", rep_mode ~= "off", cycle_repeat },
-    { sleep_ends > 0 and ("Sleep " .. sleep_left() .. " min") or "Sleep", sleep_ends > 0, cycle_sleep },
-  }
-  local cx = x
-  for _, it in ipairs(items) do
-    local w = ui.text_width(it[1], "small") + 28
-    if cx + w > x + maxw then break end
-    cx = cx + chip(c, cx, y, it[1], it[2], it[3]) + 8
-  end
-  return cx - x
-end
-
-local function state_label()
-  if play_err then return "Can't play this file", "err" end
-  if ducked and state then return "Quieter while an alert plays", "warn" end
-  if state == "paused" then return "Paused", "dim" end
-  if state == "playing" then
-    return queue_name ~= "" and ("Playing from " .. queue_name) or "Now playing", "dim"
-  end
-  if cur_t then return "Stopped", "dim" end
-  return "Ready", "dim"
-end
-
-local function draw_bars(c, x, y)
-  if state ~= "playing" then return end
-  for i = 1, 4 do
-    local v = 0.35 + 0.65 * math.abs(sin(beat * (1.7 + i * 0.6) + i * 1.3))
-    local bh = 16 * v
-    c:fill_rect(x - (5 - i) * 8, y + 16 - bh, 5, bh, "accent", 2)
-  end
-end
-
-local function draw_progress(c, x, y, w)
-  local frac = dur > 0 and min(1, pos / dur) or 0
-  bar_box = { x, y - 18, w, 44 }
-  c:fill_rect(x, y, w, 8, "surface2", 4)
-  if frac > 0 then c:fill_rect(x, y, max(8, w * frac), 8, "accent", 4) end
-  if stream then c:fill_circle(x + w * frac, y + 4, 10, "text") end
-  c:text(x, y + 20, stream and mmss(pos) or "0:00", "dim", "small")
-  c:text(x + w, y + 20, (stream and dur > 0) and ("-" .. mmss(dur - pos)) or "", "dim", "small", "rt")
-end
-
-local function draw_volume(c, x, y, w)
-  c:text(x, y, vol == 0 and "Muted" or "Volume", "dim", "small", "lm")
-  local vx, vw = x + 84, max(60, min(w - 84 - 56, 260))
-  vol_box = { vx, y - 22, vw, 44 }
-  c:fill_rect(vx, y - 4, vw, 8, "surface2", 4)
-  if vol > 0 then c:fill_rect(vx, y - 4, max(8, vw * vol / 100), 8, "text", 4) end
-  c:text(vx + vw + 12, y, vol .. "%", "dim", "small", "lm")
+-- Hits clipped to a vertical band (scrolled content under a header can't be tapped).
+local function chit(x, y, w, h, top, bottom, fn)
+  local y0, y1 = max(y, top), min(y + h, bottom)
+  if y1 > y0 then hit(x, y0, w, y1 - y0, fn) end
 end
 
 local function icon(c, kind, cx, cy, col, k)
   k = k or 1
-  if kind == "play" then c:tri(cx - 7 * k, cy - 12 * k, cx - 7 * k, cy + 12 * k, cx + 13 * k, cy, col)
+  if kind == "play" then c:tri(cx - 6 * k, cy - 10 * k, cx - 6 * k, cy + 10 * k, cx + 11 * k, cy, col)
   elseif kind == "pause" then
-    c:fill_rect(cx - 9 * k, cy - 11 * k, 6 * k, 22 * k, col, 1)
-    c:fill_rect(cx + 3 * k, cy - 11 * k, 6 * k, 22 * k, col, 1)
+    c:fill_rect(cx - 7 * k, cy - 9 * k, 5 * k, 18 * k, col, 1)
+    c:fill_rect(cx + 2 * k, cy - 9 * k, 5 * k, 18 * k, col, 1)
   elseif kind == "next" then
-    c:tri(cx - 9 * k, cy - 10 * k, cx - 9 * k, cy + 10 * k, cx + 5 * k, cy, col)
-    c:fill_rect(cx + 5 * k, cy - 10 * k, 4 * k, 20 * k, col)
+    c:tri(cx - 7 * k, cy - 8 * k, cx - 7 * k, cy + 8 * k, cx + 4 * k, cy, col)
+    c:fill_rect(cx + 4 * k, cy - 8 * k, 3 * k, 16 * k, col)
   elseif kind == "prev" then
-    c:tri(cx + 9 * k, cy - 10 * k, cx + 9 * k, cy + 10 * k, cx - 5 * k, cy, col)
-    c:fill_rect(cx - 9 * k, cy - 10 * k, 4 * k, 20 * k, col)
+    c:tri(cx + 7 * k, cy - 8 * k, cx + 7 * k, cy + 8 * k, cx - 4 * k, cy, col)
+    c:fill_rect(cx - 7 * k, cy - 8 * k, 3 * k, 16 * k, col)
+  elseif kind == "person" then
+    c:fill_circle(cx, cy - 5, 5, col)
+    c:fill_rect(cx - 9, cy + 3, 18, 8, col, 4)
+  elseif kind == "search" then
+    c:circle(cx - 2, cy - 2, 6, col, 2)
+    c:line(cx + 2, cy + 2, cx + 7, cy + 7, col, 2)
+  elseif kind == "back" then
+    c:line(cx + 4, cy - 8, cx - 4, cy, col, 2)
+    c:line(cx - 4, cy, cx + 4, cy + 8, col, 2)
   end
 end
 
--- Prev, play/pause, next as round touch targets (keys [ Space ]).
-local function transport(c, cx, cy, small)
-  local big_r, r, gap, k = 28, 23, 76, 1
-  if small then big_r, r, gap, k = 24, 20, 58, 0.85 end
-  local function btn(x, kind, big, fn)
-    if big then c:fill_circle(x, cy, big_r, "accent"); icon(c, kind, x, cy, "on_accent", k)
-    else c:fill_circle(x, cy, r, "surface2"); icon(c, kind, x, cy, "text", k) end
-    hit(x - gap / 2, cy - 30, gap, 60, fn)
+local function bars(c, cx, cy, col)
+  for i = 1, 3 do
+    local v = state == "playing" and (0.35 + 0.65 * math.abs(sin(beat * (1.3 + i * 0.7) + i * 1.7))) or (0.3 + i * 0.2)
+    local bh = 14 * v
+    c:fill_rect(cx + (i - 2) * 6 - 2, cy + 7 - bh, 4, bh, col, 1)
   end
-  btn(cx - gap, "prev", false, prev_track)
-  btn(cx, state == "playing" and "pause" or "play", true, toggle)
-  btn(cx + gap, "next", false, next_track)
+end
+
+-- The OS focus ring: 2 px accent, 8 dp radius.
+local function ring(c, x, y, w, h) c:rect(x - 3, y - 3, w + 6, h + 6, "accent", 2, 10) end
+
+-- A selected row, as the OS list draws it: a fill and, in the focused pane, an accent stripe.
+local function row_sel(c, x, y, w, h, focused)
+  c:fill_rect(x, y, w, h, focused and "sel" or "surface2")
+  if focused then c:fill_rect(x, y, 4, h, "accent") end
 end
 
 local function now_title() return cur_t and display_title(cur_t) or "Nothing playing" end
 local function now_sub()
   if not cur_t then return "" end
-  local parts = {}
-  if cur_t.artist then parts[#parts + 1] = cur_t.artist end
-  if cur_t.album_ref and cur_t.album_ref.name ~= "Unknown album" then parts[#parts + 1] = cur_t.album_ref.name
-  elseif cur_t.album then parts[#parts + 1] = cur_t.album end
-  if cur_t.year then parts[#parts + 1] = cur_t.year end
+  local parts = { display_artist(cur_t) }
+  if cur_t.album_ref and cur_t.album_ref.name ~= "Unknown album" then parts[#parts + 1] = cur_t.album_ref.name end
   return table.concat(parts, " · ")
 end
 
-local function draw_empty(c, w, h)
-  local cx, cy = w / 2, h / 2
-  local size = floor(min(120, h * 0.3, w * 0.4))
-  empty_cover(c, cx - size / 2, cy - size - 12, size)
-  if scanning and not scanned then
-    c:text(cx, cy + 22, "Scanning the library…", "dim", "body", "cm")
-    return
-  end
-  c:text(cx, cy + 20, "No music yet", "text", "title", "cm")
-  local lines = w < 560 and { "Copy .flac, .mp3 or .wav files", "to sd:/music or home:/music,", "then press Ctrl+R to rescan" }
-                or { "Copy .flac, .mp3 or .wav files (or .m3u8 playlists) to", "sd:/music or home:/music, then press Ctrl+R to rescan" }
-  for i, l in ipairs(lines) do c:text(cx, cy + 32 + 24 * i, l, "dim", "small", "cm") end
-end
+local function shown_pos() return scrub_ms or pos end
 
--- Up next: small covers of the following queue entries (tap to jump).
-local function draw_up_next(c, x, y, w)
-  local n = #queue - qpos
-  if n <= 0 then return end
-  c:text(x, y, "Up next", "dim", "small")
-  local size, gap = 64, 14
-  local cell = size + 150
-  local cols = max(1, floor((w + gap) / (cell + gap)))
-  for i = 1, min(n, cols) do
-    local t = queue[qpos + i]
-    local cx = x + (i - 1) * (cell + gap)
-    draw_art(c, art_of_track(t), display_title(t), cx, y + 26, size)
-    c:text(cx + size + 10, y + 34, fit(display_title(t), 140, "small"), "text", "small")
-    c:text(cx + size + 10, y + 60, fit(display_artist(t), 140, "small"), "dim", "small")
-    local qi = qpos + i
-    hit(cx, y + 20, cell, size + 12, function() play_at(qi) end)
+local function progress(c, x, y, w, times_y)
+  local frac = dur > 0 and min(1, shown_pos() / dur) or 0
+  bar_box = { x, y - 16, w, 32 }
+  c:fill_rect(x, y - 2, w, 4, "surface2", 2)
+  if frac > 0 then c:fill_rect(x, y - 2, max(4, w * frac), 4, "accent", 2) end
+  if stream and dur > 0 then c:fill_circle(x + w * frac, y, 6, "text") end
+  if times_y then
+    c:text(x, times_y, stream and mmss(shown_pos()) or "0:00", "dim", "small", "lm")
+    c:text(x + w, times_y, (stream and dur > 0) and mmss(dur) or "-:--", "dim", "small", "rm")
   end
 end
 
--- The big now-playing view (wide windows): the cover, and beside it a
--- column of details, chips, progress, transport and volume (top-down).
-local function draw_now(c, w, h)
-  local lbl, lcol = state_label()
-  local up_h = (#queue - qpos > 0 and h >= 560) and 110 or 0
-  local avail = h - up_h
-  local COL_H = 344
-  local size = floor(min(avail - 40, w * 0.42, 360))
-  local ax = 20
-  local tx = ax + size + 32
-  local tw = w - tx - 20
-  local block = max(size, min(COL_H, avail - 32))
-  local top_y = max(16, floor((avail - block) / 2))
-  local ay = top_y + floor((block - size) / 2)
+local function volume_slider(c, x, y, w)
+  c:text(x, y, vol == 0 and "\u{F026}" or "\u{F028}", "dim", "small", "lm")
+  local vx, vw = x + 36, w - 84
+  vol_box = { vx, y - 16, vw, 32 }
+  c:fill_rect(vx, y - 2, vw, 4, "surface2", 2)
+  if vol > 0 then c:fill_rect(vx, y - 2, max(4, vw * vol / 100), 4, "text", 2) end
+  c:fill_circle(vx + vw * vol / 100, y, 6, "text")
+  c:text(x + w, y, vol .. "%", "dim", "small", "rm")
+end
+
+-- Shuffle, prev, play / pause, next, repeat across w px centred on cx.
+local function transport(c, cx, cy, w, big)
+  local step = w / 4
+  local r = big and 28 or 20
+  local k = big and 1.2 or 1
+  local x0 = cx - 2 * step
+  c:text(x0, cy, SHUF, shuffle and "accent" or "dim", "small", "cm")
+  hit(x0 - 20, cy - 24, 40, 48, toggle_shuffle)
+  icon(c, "prev", x0 + step, cy, "text", k)
+  hit(x0 + step - 22, cy - 24, 44, 48, prev_track)
+  c:fill_circle(cx, cy, r, "accent")
+  icon(c, state == "playing" and "pause" or "play", cx + (state == "playing" and 0 or 2), cy, "on_accent", k)
+  hit(cx - r - 4, cy - r - 4, 2 * r + 8, 2 * r + 8, toggle)
+  icon(c, "next", x0 + 3 * step, cy, "text", k)
+  hit(x0 + 3 * step - 22, cy - 24, 44, 48, next_track)
+  local rx = x0 + 4 * step
+  c:text(rx, cy, "\u{F079}", rep_mode ~= "off" and "accent" or "dim", "small", "cm")
+  if rep_mode == "one" then c:text(rx + 13, cy - 11, "1", "accent", "small", "cm") end
+  hit(rx - 20, cy - 24, 40, 48, cycle_repeat)
+end
+
+local function sec_icon(c, name, x, y, col)
+  if name == "artists" then icon(c, "person", x, y, col)
+  else c:text(x, y, SEC_ICON[name], col, "small", "cm") end
+end
+
+-- ---- sidebar ----
+
+local function draw_player_side(c)
+  local g = G
+  local y0 = H - g.player_h
+  local w = g.nav_w
+  c:line(0, y0, w, y0, "border", 1)
+  local art = 56
   if cur_t then
-    draw_art(c, art_of_track(cur_t), now_title(), ax, ay, size, true)
-    hit(ax, ay, size, size, go_to_playing)
+    draw_art(c, art_of_track(cur_t), now_title(), 16, y0 + 16, art, true, 8)
   else
-    empty_cover(c, ax, ay, size)
+    c:fill_rect(16, y0 + 16, art, art, "surface2", 8)
+    c:text(16 + art / 2, y0 + 16 + art / 2, "\u{F001}", "dim", "small", "cm")
   end
-  local y = top_y + max(0, floor((block - COL_H) / 2))
-  c:text(tx, y, fit(lbl, tw - 50, "small"), lcol, "small")
-  draw_bars(c, tx + tw, y)
-  c:text(tx, y + 26, fit(now_title(), tw, "title"), cur_t and "text" or "dim", "title")
-  local ny = y + 64
-  local sub = now_sub()
-  if sub ~= "" then
-    c:text(tx, ny, fit(sub, tw, "body"), "text", "body")
-    ny = ny + 32
-  end
-  local meta = play_err or (stream and ((route == "headphones" and "Headphones" or "Speaker") ..
-               (track_meta ~= "" and (" · " .. track_meta) or "")))
-               or (cur_t and "Space plays" or "Pick an album, artist or song and press Enter")
-  c:text(tx, ny, fit(meta, tw, "small"), play_err and "err" or "dim", "small")
-  chips(c, tx, ny + 34, tw)
-  local py = ny + 100
-  draw_progress(c, tx, py, tw)
-  local ty = py + 82
-  transport(c, tx + min(tw, 360) / 2, ty)
-  if ty + 66 <= avail then draw_volume(c, tx, ty + 62, tw) end
-  if up_h > 0 then draw_up_next(c, 20, h - up_h + 6, w - 40) end
+  c:text(84, y0 + 30, fit(now_title(), w - 96, "body"), cur_t and (play_err and "err" or "text") or "dim", "body", "lm")
+  c:text(84, y0 + 58, fit(play_err or now_sub(), w - 96, "small"), play_err and "err" or "dim", "small", "lm")
+  hit(0, y0 + 8, w, 72, function()
+    pinned_now = true
+    focus = "detail"
+    redraw()
+  end)
+  progress(c, 16, y0 + 98, w - 32, y0 + 120)
+  transport(c, w / 2, y0 + 164, w - 48, false)
 end
 
--- A mini player along the bottom of the browse views (tap the cover or title for Now playing).
-local MINI_H = 84
-local function draw_mini_bar(c, w, h)
-  local y = h - MINI_H
-  c:fill_rect(0, y, w, MINI_H, "surface")
-  local frac = dur > 0 and min(1, pos / dur) or 0
-  bar_box = { 0, y - 10, w, 20 }
-  c:fill_rect(0, y, w, 4, "surface2")
-  if frac > 0 then c:fill_rect(0, y, w * frac, 4, "accent") end
-  local size = 60
-  draw_art(c, art_of_track(cur_t), now_title(), 14, y + 14, size, true)
-  local tx = 14 + size + 14
-  local tw = w - tx - 230
-  local lbl = state_label()
-  c:text(tx, y + 16, fit(now_title(), tw, "body"), "text", "body")
-  local sub = play_err or now_sub()
-  c:text(tx, y + 48, fit(sub ~= "" and sub or lbl, tw, "small"), play_err and "err" or "dim", "small")
-  hit(0, y + 8, tx + tw, MINI_H - 8, function() pinned_now = true; redraw() end)
-  transport(c, w - 110, y + MINI_H / 2 + 2, true)
-end
-
--- Header for album / artist / playlist previews: art, kind, name, details, Play / Shuffle.
-local function draw_header(c, w, kind, name, line2, line3, art_fn, list, ctx_name)
-  local size = floor(min(w * 0.38, 240))
-  local ax, ay = 20, 20
-  art_fn(ax, ay, size)
-  local tx = ax + size + 28
-  local tw = w - tx - 20
-  c:text(tx, ay + 4, kind, "dim", "small")
-  c:text(tx, ay + 30, fit(name, tw, "title"), "text", "title")
-  local y = ay + 68
-  if line2 and line2 ~= "" then c:text(tx, y, fit(line2, tw, "body"), "text", "body"); y = y + 30 end
-  if line3 and line3 ~= "" then c:text(tx, y, fit(line3, tw, "small"), "dim", "small"); y = y + 28 end
-  if #list > 0 then
-    local by = max(y + 12, ay + size - 40)
-    local pw = chip(c, tx, by, "Play", true, function()
-      if shuffle then shuffle = false; kv.set("shuffle", false) end
-      play_list(list, 1, ctx_name)
-    end)
-    chip(c, tx + pw + 10, by, "Shuffle", false, function() play_list(list, nil, ctx_name, true) end)
-  end
-  return ay + size + 24
-end
-
--- Track lines under a header (tap to play from there).
-local function draw_track_lines(c, x, y, w, bottom, list, numbered, ctx_name)
-  local lh = 40
-  local n = floor((bottom - y) / lh)
-  if n <= 0 then return end
-  local shown = min(#list, n)
-  if #list > n then shown = n - 1 end
-  for i = 1, shown do
-    local t = list[i]
-    local ly = y + (i - 1) * lh
-    local playing = cur_t == t and stream
-    if playing then c:fill_rect(x - 8, ly, w + 16, lh - 4, "surface", 8) end
-    local num = numbered and (t.num and tostring(t.num) or "·") or tostring(i)
-    c:text(x + 24, ly + 18, num, playing and "accent" or "dim", "small", "rm")
-    c:text(x + 40, ly + 18, fit(nz(t.title) or t.pl_title or strip_ext(t.name), w - 200, "body"),
-           playing and "accent" or "text", "body", "lm")
-    local rhs = numbered and "" or (nz(t.artist) or t.pl_artist or "")
-    if rhs ~= "" then c:text(x + w, ly + 18, fit(rhs, 150, "small"), "dim", "small", "rm") end
-    hit(x - 8, ly, w + 16, lh - 4, function() play_list(list, i, ctx_name) end)
-  end
-  if #list > shown then
-    c:text(x + 40, y + shown * lh + 18, "+" .. (#list - shown) .. " more in the list", "dim", "small", "lm")
-  end
-end
-
-local function draw_album(c, w, h, a)
-  local bottom = h - (cur_t and MINI_H or 0) - 10
-  local n = #a.tracks
-  local line3 = {}
-  if a.year then line3[#line3 + 1] = a.year end
-  line3[#line3 + 1] = plural(n, "song")
-  if a.genre then line3[#line3 + 1] = a.genre end
-  local y = draw_header(c, w, "ALBUM", a.name, a.artist, table.concat(line3, " · "), function(x, y, size)
-    draw_art(c, art_of_album(a), a.name, x, y, size, true)
-  end, a.tracks, a.name)
-  draw_track_lines(c, 28, y, w - 56, bottom, a.tracks, true, a.name)
-end
-
-local function draw_artist(c, w, h, ar)
-  local bottom = h - (cur_t and MINI_H or 0) - 10
-  local first = ar.albums[1]
-  local y = draw_header(c, w, "ARTIST", ar.name, plural(#ar.albums, "album") .. " · " .. plural(#ar.tracks, "song"),
-    nil, function(x, y, size)
-      draw_art(c, first and art_of_album(first), ar.name, x, y, size, true)
-    end, ar.tracks, ar.name)
-  -- The albums as a grid of covers (tap to open).
-  local cell = 150
-  local cols = max(1, floor((w - 40 + 20) / (cell + 20)))
-  local rows_fit = floor((bottom - y) / (cell + 60))
-  local slots = cols * max(0, rows_fit)
-  for i, a in ipairs(ar.albums) do
-    if i > slots then break end
-    local cx = 20 + ((i - 1) % cols) * (cell + 20)
-    local cy = y + ((i - 1) // cols) * (cell + 60)
-    if i == slots and #ar.albums > slots then
-      c:fill_rect(cx, cy, cell, cell, "surface", 10)
-      c:text(cx + cell / 2, cy + cell / 2, "+" .. (#ar.albums - slots + 1), "dim", "title", "cm")
-      break
+local function draw_nav(c)
+  local g = G
+  local w = g.nav_w
+  c:fill_rect(0, 0, w, H - g.bar, "surface")
+  c:line(w - 1, 0, w - 1, H - g.bar, "border", 1)
+  for i, name in ipairs(SECTIONS) do
+    local active = name == section
+    if mode == "wide" then
+      local y = 12 + (i - 1) * 48
+      if active then
+        c:fill_rect(8, y, w - 16, 44, focus == "nav" and "sel" or "surface2", 8)
+        if focus == "nav" then c:fill_rect(8, y + 10, 4, 24, "accent", 2) end
+      end
+      sec_icon(c, name, 36, y + 22, active and "accent" or "dim")
+      c:text(60, y + 22, SEC_LABEL[name], active and "text" or "dim", "body", "lm")
+      local hint = (name == "queue" and #queue > 0) and tostring(#queue) or ("Ctrl+" .. i)
+      c:text(w - 20, y + 22, hint, "dim", "small", "rm")
+      hit(0, y, w, 48, function() set_section(name); focus = "list"; redraw() end)
+    else
+      local y = 8 + (i - 1) * 56
+      if active then
+        c:fill_rect(8, y, 48, 48, focus == "nav" and "sel" or "surface2", 8)
+        if focus == "nav" then c:fill_rect(8, y + 12, 3, 24, "accent", 2) end
+      end
+      sec_icon(c, name, 32, y + 24, active and "accent" or "dim")
+      hit(0, y, w, 56, function() set_section(name); focus = "list"; redraw() end)
     end
-    draw_art(c, art_of_album(a), a.name, cx, cy, cell)
-    c:text(cx, cy + cell + 8, fit(a.name, cell, "small"), "text", "small")
-    c:text(cx, cy + cell + 32, fit((a.year and (a.year .. " · ") or "") .. plural(#a.tracks, "song"), cell, "small"), "dim", "small")
-    hit(cx, cy, cell, cell + 52, function()
-      if not (top() and top().kind == "artist" and top().ref == ar) then push("artist", ar) end
-      push("album", a)
+  end
+  if mode == "wide" then
+    local line = (scanning and not scanned) and "Scanning…" or (tag_left > 0 and ("Reading tags · " .. tag_left))
+                 or (plural(#songs, "song") .. " · " .. plural(#albums, "album"))
+    c:text(20, H - g.player_h - 20, fit(line, w - 40, "small"), "dim", "small", "lm")
+    draw_player_side(c)
+  end
+end
+
+-- ---- list pane ----
+
+local function entry_text(e)
+  if section == "albums" then return e.name, e.artist or "", e.year or ""
+  elseif section == "artists" then
+    return e.name, (#e.albums > 1 and (plural(#e.albums, "album") .. " · ") or "") .. plural(#e.tracks, "song"), ""
+  elseif section == "playlists" then
+    return e.name, e.tracks and plural(#e.tracks, "song") or base_of(dir_of(e.path)), ""
+  elseif section == "queue" then
+    local t = e.t
+    return display_title(t), display_artist(t), tostring(e.qi)
+  end
+  return display_title(e), display_artist(e) .. ((e.album_ref and e.album_ref.name ~= "Unknown album") and (" · " .. e.album_ref.name) or ""), ""
+end
+
+local function entry_art(c, e, x, y, s)
+  if section == "albums" then draw_art(c, art_of_album(e), e.name, x, y, s, false, 6)
+  elseif section == "artists" then
+    local first = e.albums[1]
+    draw_avatar(c, first and art_of_album(first), e.name, x, y, s)
+  elseif section == "playlists" then
+    local list = load_playlist(e)
+    local t = list[1]
+    draw_art(c, t and (t.album_ref and art_of_album(t.album_ref) or art_of_track(t)), e.name, x, y, s, false, 6)
+  elseif section == "queue" then draw_art(c, art_of_track(e.t), display_title(e.t), x, y, s, false, 6)
+  else draw_art(c, art_of_track(e), display_title(e), x, y, s, false, 6) end
+end
+
+local function entry_playing(e)
+  if not (cur_t and stream) then return false end
+  if section == "albums" then return cur_t.album_ref == e end
+  if section == "artists" then return display_artist(cur_t) == e.name end
+  if section == "queue" then return e.qi == qpos end
+  if section == "songs" then return e == cur_t end
+  return false
+end
+
+local function draw_list(c)
+  local g = G
+  local x, w = g.lx, g.lw
+  local st = lists[section]
+  local l = entries()
+  clamp_list()
+  local top, bottom = g.ly, H - g.bar
+  local i0 = floor(st.scroll / ROW_H) + 1
+  local i1 = min(#l, floor((st.scroll + g.lh) / ROW_H) + 1)
+  for i = i0, i1 do
+    local e = l[i]
+    local y = top + (i - 1) * ROW_H - st.scroll
+    local selected = i == st.sel
+    if selected then row_sel(c, x, y, w, ROW_H, focus == "list") end
+    entry_art(c, e, x + 16, y + 8, 44)
+    local title, sub, hint = entry_text(e)
+    local playing = entry_playing(e)
+    local rw = 0
+    if playing then
+      bars(c, x + w - 28, y + ROW_H / 2, "accent")
+      rw = 40
+    elseif hint ~= "" then
+      rw = ui.text_width(hint, "small") + 24
+      c:text(x + w - 16, y + 20, hint, "dim", "small", "rm")
+    end
+    local tw = w - 72 - 16 - rw
+    c:text(x + 72, y + 19, fit(title, tw - 4, "body"), playing and "accent" or "text", "body", "lm")
+    c:text(x + 72, y + 45, fit(sub, w - 72 - 16, "small"), "dim", "small", "lm")
+    local idx = i
+    chit(x, y, w, ROW_H, top, bottom, function()
+      focus = "list"
+      if section == "songs" or section == "queue" then activate_entry(idx)
+      elseif mode ~= "wide" or st.sel == idx then select_list(idx); open_detail()
+      else select_list(idx) end
+    end)
+  end
+  if #l == 0 then
+    local msg = query ~= "" and ("Nothing matches “" .. query .. "”")
+                or (section == "queue" and "The queue is empty") or (section == "playlists" and "No .m3u8 playlists")
+                or ("No " .. SEC_LABEL[section]:lower() .. " yet")
+    c:text(x + w / 2, top + 48, fit(msg, w - 32, "small"), "dim", "small", "cm")
+  end
+  if #l * ROW_H > g.lh then
+    local th = max(32, g.lh * g.lh / (#l * ROW_H))
+    local ty = top + (g.lh - th) * (st.scroll / (#l * ROW_H - g.lh))
+    c:fill_rect(x + w - 6, ty + 2, 3, th - 4, "border", 1)
+  end
+  -- The title row (drawn last: rows scroll under it).
+  c:fill_rect(x, 0, w, top, "bg")
+  c:line(x, top - 1, x + w, top - 1, "border", 1)
+  c:text(x + 20, top / 2, SEC_LABEL[section], "text", "title", "lm")
+  local tw = ui.text_width(SEC_LABEL[section], "title")
+  local fw = max(120, min(200, w - tw - 56))
+  local fx = x + w - 16 - fw
+  if ui.text_width(SEC_LABEL[section], "title") + 40 + ui.text_width(tostring(#l), "small") < fx - x then
+    c:text(x + 28 + tw, top / 2 + 2, tostring(#l), "dim", "small", "lm")
+  end
+  c:fill_rect(fx, 8, fw, 36, "surface", 8)
+  c:rect(fx, 8, fw, 36, query ~= "" and "accent" or "border", 1, 8)
+  icon(c, "search", fx + 20, 26, query ~= "" and "accent" or "dim")
+  if query ~= "" then c:text(fx + 36, 26, fit(query, fw - 44, "small"), "text", "small", "lm")
+  else c:text(fx + 36, 26, "Type to filter", "dim", "small", "lm") end
+  hit(fx, 8, fw, 36, function()
+    if query ~= "" then query = ""; lists[section].sel = 1; lists[section].scroll = 0; redraw()
+    else ui.toast("Type to filter this list; Esc clears", 1500) end
+  end)
+end
+
+-- ---- detail pane ----
+
+local function draw_hero(c, b, ox, oy, top, bottom)
+  local boxes, size, tx = hero_geom(b)
+  local y = oy + b.y
+  local kind, name, line2, meta
+  local ref = detail.ref
+  if detail.kind == "album" then
+    draw_art(c, art_of_album(ref), ref.name, ox, y, size, true, 8)
+    kind, name, line2 = "ALBUM", ref.name, ref.artist
+    local m = {}
+    if ref.year then m[#m + 1] = ref.year end
+    m[#m + 1] = plural(#ref.tracks, "song")
+    if ref.genre then m[#m + 1] = ref.genre end
+    meta = table.concat(m, " · ")
+  elseif detail.kind == "artist" then
+    local first = ref.albums[1]
+    draw_avatar(c, first and art_of_album(first), ref.name, ox, y, size, true)
+    kind, name = "ARTIST", ref.name
+    meta = plural(#ref.albums, "album") .. " · " .. plural(#ref.tracks, "song")
+  else
+    local list = load_playlist(ref)
+    local srcs, seen = {}, {}
+    for _, t in ipairs(list) do
+      local src = t.album_ref and art_of_album(t.album_ref) or art_of_track(t)
+      local k = src and (src[1] .. (src[2] or 0))
+      if src and not seen[k] then seen[k] = true; srcs[#srcs + 1] = src end
+      if #srcs == 4 then break end
+    end
+    if #srcs == 4 then
+      local half = floor(size / 2)
+      c:fill_rect(ox, y, size, size, "surface2", 8)
+      for k = 1, 4 do
+        local pic = get_pic(srcs[k], half, true)
+        if pic then c:image(pic, ox + ((k - 1) % 2) * half, y + ((k - 1) // 2) * half, 0) end
+      end
+    else
+      draw_art(c, srcs[1], ref.name, ox, y, size, true, 8)
+    end
+    kind, name = "PLAYLIST", ref.name
+    meta = ref.err or plural(#list, "song")
+  end
+  local x = ox + tx
+  local w = G.dinner - tx
+  c:text(x, y + 10, kind, "dim", "small", "lm")
+  c:text(x, y + 40, fit(name, w, "title"), "text", "title", "lm")
+  local ly = y + 74
+  if line2 and line2 ~= "" then
+    c:text(x, ly, fit(line2, w, "body"), "accent", "body", "lm")
+    local who = line2
+    chit(x, ly - 16, min(w, ui.text_width(line2, "body")), 32, top, bottom, function() go_to_artist(who) end)
+    ly = ly + 30
+  end
+  if meta then c:text(x, ly, fit(meta, w, "small"), "dim", "small", "lm") end
+  for i, r in ipairs(boxes) do
+    local bt = HERO_BTNS[i]
+    local bx, by = ox + r[1], oy + r[2]
+    c:fill_rect(bx, by, r[3], r[4], i == 1 and "accent" or "surface2", 8)
+    local col = i == 1 and "on_accent" or "text"
+    c:text(bx + 16, by + 20, bt[1], col, "small", "lm")
+    if bt[2] then c:text(bx + r[3] - 12, by + 20, bt[2], i == 1 and "on_accent" or "dim", "small", "rm") end
+    if focus == "detail" and detail.sel and detail.sel.b == 1 and detail.sel.i == i then ring(c, bx, by, r[3], r[4]) end
+    local bi = i
+    chit(bx, by, r[3], r[4], top, bottom, function()
+      focus = "detail"
+      detail.sel = { b = 1, i = bi }
+      activate_detail(b, bi)
     end)
   end
 end
 
--- Up to four different covers of a playlist, as a 2 x 2 mosaic.
-local function mosaic(c, list, name, x, y, size)
-  local srcs, seen = {}, {}
-  for _, t in ipairs(list) do
-    local a = t.album_ref
-    local src = a and art_of_album(a) or art_of_track(t)
-    local k = src and (src[1] .. src[2]) or nil
-    if src and not seen[k] then seen[k] = true; srcs[#srcs + 1] = src end
-    if #srcs == 4 then break end
+local function draw_rows(c, b, bi, ox, oy, v0, v1, top, bottom)
+  local i0 = max(1, floor((v0 - b.y) / b.row_h) + 1)
+  local i1 = min(#b.list, floor((v1 - b.y) / b.row_h) + 1)
+  local w = G.dinner
+  for i = i0, i1 do
+    local x = b.list[i]
+    local y = oy + b.y + (i - 1) * b.row_h
+    local rh = b.row_h
+    local sel = detail.sel and detail.sel.b == bi and detail.sel.i == i
+    if sel then row_sel(c, ox - G.dpad, y, w + 2 * G.dpad, rh, focus == "detail")
+    elseif b.kind == "track" and detail.mark == x then c:fill_rect(ox - G.dpad, y, w + 2 * G.dpad, rh, "surface2") end
+    local mid = y + rh / 2
+    if b.kind == "album" then
+      draw_art(c, art_of_album(x), x.name, ox, y + 8, 44, false, 6)
+      c:text(ox + 56, y + 19, fit(x.name, w - 140, "body"), "text", "body", "lm")
+      c:text(ox + 56, y + 45, plural(#x.tracks, "song"), "dim", "small", "lm")
+      if x.year then c:text(ox + w, y + 20, x.year, "dim", "small", "rm") end
+    else
+      local playing = cur_t == x and stream ~= nil
+      local tx
+      if b.thumbs then
+        draw_art(c, art_of_track(x), display_title(x), ox, y + 8, rh - 16, false, 6)
+        if playing then
+          c:alpha(0.6):fill_rect(ox, y + 8, rh - 16, rh - 16, "#000000", 6):alpha(1)
+          bars(c, ox + (rh - 16) / 2, mid, "#ffffff")
+        end
+        tx = ox + rh - 4
+      else
+        if playing then bars(c, ox + 14, mid, "accent")
+        else c:text(ox + 24, mid, tostring(x.num or i), "dim", "small", "rm") end
+        tx = ox + 44
+      end
+      local title = nz(x.title) or x.pl_title or strip_ext(x.name)
+      local artist = nz(x.artist) or x.pl_artist
+      if b.album_artist and artist == b.album_artist then artist = nil end
+      local col = playing and "accent" or "text"
+      if artist and rh >= 52 then
+        c:text(tx, y + 19, fit(title, w - (tx - ox), "body"), col, "body", "lm")
+        c:text(tx, y + 45, fit(artist, w - (tx - ox), "small"), "dim", "small", "lm")
+      elseif artist then
+        local aw = min(floor(w * 0.35), ui.text_width(artist, "small"))
+        c:text(tx, mid, fit(title, w - (tx - ox) - aw - 16, "body"), col, "body", "lm")
+        c:text(ox + w, mid, fit(artist, aw, "small"), "dim", "small", "rm")
+      else
+        c:text(tx, mid, fit(title, w - (tx - ox), "body"), col, "body", "lm")
+      end
+    end
+    local idx = i
+    chit(ox - G.dpad, y, w + 2 * G.dpad, rh, top, bottom, function()
+      focus = "detail"
+      detail.sel = { b = bi, i = idx }
+      activate_detail(b, idx)
+    end)
   end
-  if #srcs < 4 then
-    draw_art(c, srcs[1], name, x, y, size, true)
+end
+
+local function draw_now(c, x, y, w, h)
+  local pad = 24
+  local S = floor(max(96, min(w - 2 * pad, h - 280, 320)))
+  local ax = floor(x + (w - S) / 2)
+  local ay = y + 20
+  if cur_t then
+    draw_art(c, art_of_track(cur_t), now_title(), ax, ay, S, true, 8)
+    hit(ax, ay, S, S, go_to_playing)
+  else
+    c:fill_rect(ax, ay, S, S, "surface", 8)
+    c:text(ax + S / 2, ay + S / 2, "\u{F001}", "dim", "body", "cm")
+  end
+  local cx = x + w / 2
+  local cw = min(w - 2 * pad, 440)
+  local ty = ay + S + 28
+  c:text(cx, ty, fit(now_title(), cw, "title"), cur_t and "text" or "dim", "title", "cm")
+  if cur_t then
+    local artist = display_artist(cur_t)
+    c:text(cx, ty + 32, fit(artist, cw, "body"), "accent", "body", "cm")
+    local aw = min(cw, ui.text_width(artist, "body"))
+    hit(cx - aw / 2, ty + 16, aw, 32, function() go_to_artist(artist) end)
+    local m = {}
+    if cur_t.album_ref and cur_t.album_ref.name ~= "Unknown album" then m[#m + 1] = cur_t.album_ref.name end
+    if cur_t.year then m[#m + 1] = cur_t.year end
+    if track_meta ~= "" then m[#m + 1] = track_meta end
+    c:text(cx, ty + 60, fit(play_err or table.concat(m, " · "), cw, "small"), play_err and "err" or "dim", "small", "cm")
+  else
+    c:text(cx, ty + 32, "Pick an album, artist or song", "dim", "small", "cm")
+  end
+  local py = ty + 96
+  progress(c, cx - cw / 2, py, cw, py + 22)
+  transport(c, cx, py + 70, min(cw, 320), true)
+  local vy = py + 130
+  if vy + 12 <= y + h then volume_slider(c, cx - cw / 2, vy, cw) end
+  local sy = vy + 32
+  if sy + 36 <= y + h then
+    local label = sleep_ends > 0 and ("Sleep in " .. sleep_left() .. " min") or "Sleep timer"
+    local bw = ui.text_width(label, "small") + ui.text_width("Ctrl+T", "small") + 44
+    local bx = cx - bw / 2
+    c:fill_rect(bx, sy, bw, 36, sleep_ends > 0 and "accent" or "surface2", 8)
+    c:text(bx + 14, sy + 18, label, sleep_ends > 0 and "on_accent" or "text", "small", "lm")
+    c:text(bx + bw - 12, sy + 18, "Ctrl+T", sleep_ends > 0 and "on_accent" or "dim", "small", "rm")
+    hit(bx, sy, bw, 36, cycle_sleep)
+  end
+  local qy = sy + 64
+  if qy + 60 < y + h and #queue > qpos then
+    c:text(cx - cw / 2, qy, "UP NEXT", "dim", "small", "lm")
+    local n = min(#queue - qpos, floor((y + h - qy - 16) / 48))
+    for i = 1, n do
+      local t = queue[qpos + i]
+      local ry = qy + 16 + (i - 1) * 48
+      draw_art(c, art_of_track(t), display_title(t), cx - cw / 2, ry + 6, 36, false, 6)
+      c:text(cx - cw / 2 + 48, ry + 24, fit(display_title(t) .. "  ·  " .. display_artist(t), cw - 48, "small"), "text", "small", "lm")
+      local qi = qpos + i
+      hit(cx - cw / 2, ry, cw, 48, function() play_at(qi) end)
+    end
+  end
+end
+
+local function draw_detail(c)
+  local g = G
+  local kind, ref = sync_detail()
+  local x0, w = g.dx, g.dw
+  local top, bottom = g.dy, g.dy + g.dh
+  if kind == "now" then
+    draw_now(c, x0, top, w, g.dh)
+  else
+    local L = build_detail(kind, ref)
+    clamp_detail(L)
+    local ox, oy = x0 + g.dpad, top - detail.scroll
+    local v0, v1 = detail.scroll - 20, detail.scroll + g.dh + 20
+    for bi, b in ipairs(L.blocks) do
+      if b.y + b.h >= v0 and b.y <= v1 then
+        if b.type == "hero" then draw_hero(c, b, ox, oy, top, bottom)
+        elseif b.type == "rows" then draw_rows(c, b, bi, ox, oy, v0, v1, top, bottom)
+        elseif b.type == "label" then c:text(ox, oy + b.y + b.h - 12, b.text, "dim", "small", "lm") end
+      end
+    end
+    if L.h > g.dh then
+      local th = max(32, g.dh * g.dh / L.h)
+      local ty = top + (g.dh - th) * (detail.scroll / (L.h - g.dh))
+      c:fill_rect(x0 + w - 6, ty + 2, 3, th - 4, "border", 1)
+    end
+  end
+  if mode ~= "wide" then
+    -- The narrow detail's title row: back, and what it is.
+    c:fill_rect(x0, 0, w, HEAD_H, "bg")
+    c:line(x0, HEAD_H - 1, x0 + w, HEAD_H - 1, "border", 1)
+    icon(c, "back", x0 + 24, HEAD_H / 2, "text")
+    local label = kind == "now" and "Now playing" or ref.name
+    c:text(x0 + 44, HEAD_H / 2, fit(label, w - 120, "title"), "text", "title", "lm")
+    c:text(x0 + w - 16, HEAD_H / 2, "Esc", "dim", "small", "rm")
+    hit(x0, 0, w, HEAD_H, close_detail)
+  end
+end
+
+-- A narrow window's player: one row along the bottom.
+local function draw_bar(c)
+  local y0 = H - G.bar
+  c:fill_rect(0, y0, W, G.bar, "surface")
+  c:line(0, y0, W, y0, "border", 1)
+  local frac = dur > 0 and min(1, shown_pos() / dur) or 0
+  if frac > 0 then c:fill_rect(0, y0, W * frac, 2, "accent") end
+  bar_box = { 0, y0 - 8, W, 18 }
+  if cur_t then draw_art(c, art_of_track(cur_t), now_title(), 12, y0 + 10, 44, true, 6)
+  else c:fill_rect(12, y0 + 10, 44, 44, "surface2", 6) end
+  local tw = W - 68 - 160
+  c:text(68, y0 + 20, fit(now_title(), tw, "body"), cur_t and "text" or "dim", "body", "lm")
+  c:text(68, y0 + 46, fit(play_err or now_sub(), tw, "small"), play_err and "err" or "dim", "small", "lm")
+  hit(0, y0 + 6, 68 + tw, G.bar - 6, function() pinned_now = true; opened = true; focus = "detail"; redraw() end)
+  icon(c, "prev", W - 132, y0 + 32, "text")
+  hit(W - 156, y0 + 8, 48, 52, prev_track)
+  c:fill_circle(W - 84, y0 + 32, 22, "accent")
+  icon(c, state == "playing" and "pause" or "play", W - 84 + (state == "playing" and 0 or 2), y0 + 32, "on_accent")
+  hit(W - 110, y0 + 6, 52, 52, toggle)
+  icon(c, "next", W - 36, y0 + 32, "text")
+  hit(W - 60, y0 + 8, 48, 52, next_track)
+end
+
+local function draw_mini(c)
+  hits, bar_box, vol_box = {}, nil, nil
+  c:clear("surface")
+  local pad, size = 12, min(56, H - 24)
+  if cur_t then draw_art(c, art_of_track(cur_t), now_title(), pad, pad, size, true, 8)
+  else c:fill_rect(pad, pad, size, size, "surface2", 8) end
+  local tx = pad + size + 12
+  c:text(tx, pad + 14, fit(now_title(), W - tx - pad, "body"), "text", "body", "lm")
+  c:text(tx, pad + 42, fit(now_sub(), W - tx - pad, "small"), "dim", "small", "lm")
+  local by = pad + size + 14
+  if by + 8 < H then progress(c, pad, by, W - 2 * pad, nil) end
+  if by + 64 < H then transport(c, W / 2, by + 40, min(W - 40, 280), false) end
+end
+
+local function draw_empty(c)
+  local g = G
+  local x, w = g.lx, W - g.lx
+  local cy = (H - g.bar) / 2
+  c:text(x + w / 2, cy - 40, "\u{F001}", "dim", "body", "cm")
+  if scanning and not scanned then
+    c:text(x + w / 2, cy, "Scanning the library…", "dim", "body", "cm")
     return
   end
-  local half = floor(size / 2)
-  for i = 1, 4 do
-    local px, py = x + ((i - 1) % 2) * half, y + ((i - 1) // 2) * half
-    local pic = get_pic(srcs[i], half, true)
-    if pic then c:image(pic, px, py, 0) else c:sprite(gen_cover(c, name .. i, half), px, py) end
-  end
-end
-
-local function draw_playlist(c, w, h, pl)
-  local bottom = h - (cur_t and MINI_H or 0) - 10
-  local list = load_playlist(pl)
-  local y = draw_header(c, w, "PLAYLIST", pl.name, pl.err or plural(#list, "song"), base_of(dir_of(pl.path)),
-    function(x, y, size) mosaic(c, list, pl.name, x, y, size) end, list, pl.name)
-  draw_track_lines(c, 28, y, w - 56, bottom, list, false, pl.name)
-end
-
--- What the wide canvas previews: the selected album / artist / playlist row,
--- else the drill-down being browsed, else Now playing.
-local function browse_target()
-  if pinned_now then return nil end
-  local r = list_w and rows[list_w:selected() or 0]
-  if r then
-    if r.kind == "album" or r.kind == "artist" or r.kind == "playlist" then return r.kind, r.ref end
-    if r.kind == "artist_songs" then return "artist", r.ref end
-  end
-  local e = top()
-  if e then
-    if e.kind == "artist_songs" then return "artist", e.ref end
-    return e.kind, e.ref
-  end
-end
-
-local function draw_compact(c, w, h)
-  local lbl, lcol = state_label()
-  local pad = 12
-  local size = floor(max(40, min(w * 0.24, 92, h - 160)))
-  local ax, ay = pad, pad
-  if cur_t then draw_art(c, art_of_track(cur_t), now_title(), ax, ay, size, true) else empty_cover(c, ax, ay, size) end
-  if cur_t then hit(ax, ay, size, size, go_to_playing) end
-  local tx = ax + size + 14
-  local tw = w - tx - pad
-  c:text(tx, ay, fit(lbl, tw - 44, "small"), lcol, "small")
-  draw_bars(c, tx + tw, ay)
-  c:text(tx, ay + 22, fit(now_title(), tw, "title"), cur_t and "text" or "dim", "title")
-  local sub = play_err or now_sub()
-  if sub ~= "" and size >= 70 then
-    c:text(tx, ay + 54, fit(sub, tw, "small"), play_err and "err" or "dim", "small")
-  end
-  local y = ay + size + 20
-  if y + 34 <= h then
-    draw_progress(c, pad, y, w - 2 * pad)
-    y = y + 44
-  end
-  if y + 56 <= h then
-    transport(c, w / 2, y + 28)
-    y = y + 64
-  end
-  if y + 32 <= h then
-    local used = chips(c, pad, y, w - 2 * pad)
-    if w - 2 * pad - used >= 250 then
-      draw_volume(c, pad + used + 16, y + 16, w - 2 * pad - used - 16)
-      return
-    end
-    y = y + 50
-  end
-  if y + 12 <= h then draw_volume(c, pad, y + 4, w - 2 * pad) end
-end
-
-local function draw_mini(c, w, h)
-  local lbl = state_label()
-  local pad, size = 10, 44
-  if cur_t then draw_art(c, art_of_track(cur_t), now_title(), pad, pad, size, true) else empty_cover(c, pad, pad, size) end
-  local tx, tw = pad + size + 12, w - 2 * pad - size - 12
-  local times = stream and dur > 0 and (mmss(pos) .. " / " .. mmss(dur)) or lbl
-  c:text(tx, pad - 2, fit(times, tw - 44, "small"), play_err and "err" or "dim", "small")
-  draw_bars(c, tx + tw, pad - 2)
-  c:text(tx, pad + 18, fit(now_title(), tw, "title"), cur_t and "text" or "dim", "title")
-  local by = pad + size + 12
-  local frac = dur > 0 and min(1, pos / dur) or 0
-  bar_box = { pad, by - 12, w - 2 * pad, 28 }
-  c:fill_rect(pad, by, w - 2 * pad, 6, "surface2", 3)
-  if frac > 0 then c:fill_rect(pad, by, max(6, (w - 2 * pad) * frac), 6, "accent", 3) end
-  if by + 16 + 56 <= h then transport(c, w / 2, max(by + 44, h - 34)) end
+  c:text(x + w / 2, cy, "No music yet", "text", "title", "cm")
+  c:text(x + w / 2, cy + 36, fit("Copy .flac, .mp3 or .wav files (and .m3u8 playlists) to sd:/music", w - 40, "small"), "dim", "small", "cm")
+  c:text(x + w / 2, cy + 62, fit("or home:/music, then Ctrl+R rescans", w - 40, "small"), "dim", "small", "cm")
 end
 
 draw = function(c, w, h)
   frame_no = frame_no + 1
-  c:clear("bg")
+  W, H = w, h
+  local was = mode
+  mode = (w >= 1000 and h >= 420) and "wide" or (w >= 380 and h >= 320) and "compact" or "mini"
+  if was ~= mode then opened = false; detail.lay = nil end
   hits, bar_box, vol_box = {}, nil, nil
-  if not cur_t and #tracks == 0 and #playlists == 0 then
-    draw_empty(c, w, h)
-    return
+  if mode == "mini" then draw_mini(c); return end
+  geom()
+  c:clear("bg")
+  if #songs == 0 and #playlists == 0 and not cur_t then
+    draw_empty(c)
+  elseif mode == "wide" then
+    draw_detail(c)
+    draw_list(c)
+    c:line(G.dx, 0, G.dx, H, "border", 1)
+  elseif opened or pinned_now then
+    draw_detail(c)
+  else
+    draw_list(c)
   end
-  if compact == "mini" or (compact ~= "wide" and h < 230) then draw_mini(c, w, h); return end
-  if compact == "compact" or w < 520 or h < 300 then draw_compact(c, w, h); return end
-  local kind, ref = browse_target()
-  if not kind then draw_now(c, w, h); return end
-  if kind == "album" then draw_album(c, w, h, ref)
-  elseif kind == "artist" then draw_artist(c, w, h, ref)
-  elseif kind == "playlist" then draw_playlist(c, w, h, ref) end
-  if cur_t then draw_mini_bar(c, w, h) end
+  draw_nav(c)
+  if mode ~= "wide" then draw_bar(c) end
 end
 
 redraw = function() if view then view:redraw() end end
 
+-- ---- input ----
+
+local touch
+local fling, fling_pane = 0, nil
+
+local function inside(b, x, y) return b and x >= b[1] - 10 and x <= b[1] + b[3] + 10 and y >= b[2] and y <= b[2] + b[4] end
+local function bar_ms(x) return dur * max(0, min(1, (x - bar_box[1]) / bar_box[3])) end
+local function set_vol_x(x)
+  audio.volume(floor(100 * max(0, min(1, (x - vol_box[1]) / vol_box[3])) + 0.5))
+  refresh()
+end
+
+local function pane_at(x, y)
+  local g = G
+  if mode == "mini" or y >= H - g.bar or x < g.nav_w then return nil end
+  if mode == "wide" then
+    if x < g.dx and y >= g.ly then return "list" end
+    if x >= g.dx and detail.kind ~= "now" then return "detail" end
+    return nil
+  end
+  if opened or pinned_now then return detail.kind ~= "now" and y >= g.dy and "detail" or nil end
+  return y >= g.ly and "list" or nil
+end
+
+local function scroll_pane(pane, v)
+  if pane == "list" then
+    local st = lists[section]
+    st.scroll = v
+    clamp_list()
+    return st.scroll
+  end
+  detail.scroll = v
+  clamp_detail(detail.lay)
+  return detail.scroll
+end
+
+local function pane_scroll(pane) return pane == "list" and lists[section].scroll or detail.scroll end
+
 on_press = function(c, x, y)
-  local b = bar_box
-  if b and stream and dur > 0 and x >= b[1] - 10 and x <= b[1] + b[3] + 10 and y >= b[2] and y <= b[2] + b[4] then
-    seek_to(dur * max(0, min(1, (x - b[1]) / b[3])))
+  fling = 0
+  touch = { x0 = x, y0 = y, ly = y, lt = timer.now(), vy = 0, moved = false, region = "tap" }
+  if inside(bar_box, x, y) and stream and dur > 0 then
+    touch.region = "seek"
+    scrub_ms = bar_ms(x)
+    redraw()
+  elseif inside(vol_box, x, y) then
+    touch.region = "vol"
+    set_vol_x(x)
+  else
+    local pane = pane_at(x, y)
+    if pane then
+      touch.region = pane
+      touch.scroll0 = pane_scroll(pane)
+    end
+  end
+end
+
+on_drag = function(c, x, y)
+  local t = touch
+  if not t then return end
+  if not t.moved and (math.abs(y - t.y0) > 10 or math.abs(x - t.x0) > 10) then t.moved = true end
+  if t.region == "seek" then scrub_ms = bar_ms(x); redraw()
+  elseif t.region == "vol" then set_vol_x(x)
+  elseif (t.region == "list" or t.region == "detail") and t.moved then
+    scroll_pane(t.region, t.scroll0 - (y - t.y0))
+    local now = timer.now()
+    t.vy = 0.5 * t.vy + 0.5 * ((y - t.ly) * 1000 / max(1, now - t.lt))
+    t.ly, t.lt = y, now
+    redraw()
+  end
+end
+
+on_release = function(c, x, y)
+  local t = touch
+  touch = nil
+  if not t then return end
+  if t.region == "seek" then
+    local ms = scrub_ms
+    scrub_ms = nil
+    if ms then seek_to(ms) end
     return
   end
-  local vb = vol_box
-  if vb and x >= vb[1] - 10 and x <= vb[1] + vb[3] + 10 and y >= vb[2] and y <= vb[2] + vb[4] then
-    audio.volume(floor(100 * max(0, min(1, (x - vb[1]) / vb[3])) + 0.5))
-    refresh()
+  if t.region == "vol" then return end
+  if t.moved then
+    if (t.region == "list" or t.region == "detail") and math.abs(t.vy) > 250 and timer.now() - t.lt < 100 then
+      fling, fling_pane = -t.vy, t.region
+      anim_tick()
+    end
     return
   end
   for i = #hits, 1, -1 do
@@ -1577,7 +2003,92 @@ on_press = function(c, x, y)
     if x >= hb[1] and x <= hb[1] + hb[3] and y >= hb[2] and y <= hb[2] + hb[4] then hb[5](); return end
   end
 end
+
+anim_tick = function()
+  if not view or view:animating() or fling == 0 then return end
+  view:animate(function(c, dt)
+    if fling == 0 then return false end
+    local before = pane_scroll(fling_pane)
+    local after = scroll_pane(fling_pane, before + fling * dt)
+    fling = fling * (0.94 ^ (dt * 60))
+    if math.abs(fling) < 40 or after == before then fling = 0; return false end
+  end)
 end
+
+local function set_query(q)
+  query = q
+  local st = lists[section]
+  st.sel, st.scroll = 1, 0
+  focus = "list"
+  pinned_now = false
+  if mode ~= "wide" then opened = false end
+  redraw()
+end
+
+local K_UP, K_DOWN, K_RIGHT, K_LEFT, K_ENTER, K_ESC, K_BKSP = 17, 18, 19, 20, 10, 27, 8
+local K_HOME, K_END, K_PGUP, K_PGDN, K_SPACE, K_DEL = 2, 3, 14, 15, 32, 127
+
+on_key = function(c, key, text, mods)
+  if mods & 0x0C ~= 0 then return end          -- Ctrl / Alt: window shortcuts
+  if mode == "mini" then
+    if key == K_SPACE or key == K_ENTER then toggle() end
+    return
+  end
+  if key == K_SPACE and query == "" then toggle(); return end
+  local in_detail = focus == "detail" and (mode == "wide" or opened or pinned_now)
+  if in_detail and detail.kind == "now" then
+    if key == K_LEFT then
+      if mode == "wide" then focus = "list"; redraw() else seek(-10000) end
+    elseif key == K_RIGHT then seek(10000)
+    elseif key == K_UP then volume(5)
+    elseif key == K_DOWN then volume(-5)
+    elseif key == K_ENTER then toggle()
+    elseif key == K_ESC or key == K_BKSP then pinned_now = false; close_detail() end
+    return
+  end
+  if focus == "nav" then
+    local idx = index_of(SECTIONS, section) or 1
+    if key == K_UP and idx > 1 then set_section(SECTIONS[idx - 1]); focus = "nav"
+    elseif key == K_DOWN and idx < #SECTIONS then set_section(SECTIONS[idx + 1]); focus = "nav"
+    elseif key == K_RIGHT or key == K_ENTER then focus = "list"; redraw()
+    elseif key >= 32 and key < 0xE000 and key ~= K_DEL and text and text ~= "" then set_query(query .. text) end
+    return
+  end
+  if in_detail then
+    if key == K_UP then detail_nav(0, -1)
+    elseif key == K_DOWN then detail_nav(0, 1)
+    elseif key == K_LEFT then detail_nav(-1, 0)
+    elseif key == K_RIGHT then detail_nav(1, 0)
+    elseif key == K_ENTER then if not activate_selected() then detail_nav(0, 0) end
+    elseif key == K_ESC or key == K_BKSP then close_detail()
+    elseif key == K_HOME or key == K_PGUP then detail.sel = nil; detail_nav(0, 0)
+    elseif key >= 32 and key < 0xE000 and key ~= K_DEL and text and text ~= "" then set_query(query .. text) end
+    return
+  end
+  -- The list.
+  local st = lists[section]
+  local n = #entries()
+  if key == K_UP then select_list(st.sel - 1)
+  elseif key == K_DOWN then select_list(st.sel + 1)
+  elseif key == K_PGUP then select_list(st.sel - max(1, floor(G.lh / ROW_H) - 1))
+  elseif key == K_PGDN then select_list(st.sel + max(1, floor(G.lh / ROW_H) - 1))
+  elseif key == K_HOME then select_list(1)
+  elseif key == K_END then select_list(n)
+  elseif key == K_LEFT then focus = "nav"; redraw()
+  elseif key == K_RIGHT then if n > 0 then open_detail() end
+  elseif key == K_ENTER then activate_entry(st.sel)
+  elseif key == K_ESC then
+    if query ~= "" then set_query("") else focus = "nav"; redraw() end
+  elseif key == K_BKSP then
+    if query ~= "" then
+      local len = utf8.len(query) or #query
+      set_query(len > 1 and query:sub(1, (utf8.offset(query, len) or #query) - 1) or "")
+    end
+  elseif key >= 32 and key < 0xE000 and key ~= K_DEL and text and text ~= "" then
+    set_query(query .. text)
+  end
+end
+end)()
 
 -- ---- scanning --------------------------------------------------------------------------------
 
@@ -1586,11 +2097,12 @@ local open_path          -- forward
 
 local function after_index()
   build_index()
-  -- Playlist and queue entries made before the scan: swap in library tracks.
   for i, t in ipairs(queue) do queue[i] = by_path[t.path:lower()] or t end
   for i, t in ipairs(queue_orig) do queue_orig[i] = by_path[t.path:lower()] or t end
   if cur_t then cur_t = by_path[cur_t.path:lower()] or cur_t end
   for _, pl in ipairs(playlists) do pl.tracks = nil end
+  libver = libver + 1
+  detail = { key = nil, scroll = 0 }
 end
 
 -- Two passes after the window is up: list the folders (the library shows at
@@ -1598,7 +2110,6 @@ end
 local function scan()
   if scanning then return end
   scanning, scanned = true, false
-  update_status()
   redraw()
   timer.after(0, function()
     tracks, by_path, playlists, dir_art = {}, {}, {}, {}
@@ -1618,8 +2129,6 @@ local function scan()
     after_index()
     scanned = true
     tag_left = #todo
-    refresh_rows()
-    if list_w and not list_w:selected() and rows[1] then list_w:select(1) end
     redraw()
     if pending_open then
       local p = pending_open
@@ -1635,7 +2144,7 @@ local function scan()
       end
       tag_left = #todo - i
       if i < #todo then
-        if i % 50 < 5 then update_status() end
+        if i % 25 < 3 then redraw() end
         timer.after(10, batch)
       else
         scanning = false
@@ -1643,7 +2152,6 @@ local function scan()
           after_index()
           save_cache()
         end
-        refresh_rows()
         redraw()
       end
     end
@@ -1653,128 +2161,60 @@ end
 
 -- ---- window ----------------------------------------------------------------------------------
 
-local function on_filter(_, t)
-  if (t or "") == filter_q then return end
-  filter_q = t or ""
-  local other = list_w == list_a and field_b or field_a
-  if other:text() ~= filter_q then other:set_text(filter_q) end
-  build_rows()
-  if list_w and rows[1] then list_w:select(1) end
-  redraw()
-end
-
-local function on_select()
-  if compact == "wide" then redraw() end
-end
-
-local function tab_row(id, hidden)
-  local spec = { id = id, hidden = hidden }
-  for _, name in ipairs(TABS) do
-    spec[#spec + 1] = ui.button{ TAB_SHORT[name], id = id .. "_" .. name, grow = 1,
-                                 on_press = function() set_tab(name) end }
-  end
-  return ui.row(spec)
-end
-
--- The compact list (and its tabs and filter) only when there is something to list.
-local function show_list(win)
-  local on = compact == "compact" and not (scanned and #tracks == 0 and #playlists == 0)
-  win:find("tabs2"):hide(not on)
-  field_b:hide(not on)
-  list_b:hide(not on)
-end
-
-local win
--- Wide (>= 900 px): library | canvas. Compact (a split pane): player on top,
--- tabs + filter + list below. Mini (an overlay corner): just the player.
-local function layout(w_, w, h)
-  local m = w >= 900 and "wide" or h >= 400 and "compact" or "mini"
-  if m == compact then return end
-  local sel = list_w and list_w:selected()
-  compact = m
-  local narrow = m ~= "wide"
-  win:find("split").left:hide(narrow)
-  show_list(win)
-  win:find("status"):hide(m == "mini")
-  list_w = narrow and list_b or list_a
-  local other = narrow and field_b or field_a
-  if other:text() ~= filter_q then other:set_text(filter_q) end
-  if sel and rows[sel] then list_w:select(sel) end
-  if m ~= "mini" then list_w:focus() end
-  redraw()
-end
-
-win = ui.window{
+local win = ui.window{
   title = "Music",
-  on_resize = layout,
-  ui.split{ id = "split", ratio = 0.42,
-    ui.column{ grow = 1,
-      tab_row("tabs"),
-      ui.field{ id = "search", placeholder = "Filter (Ctrl+F)", on_change = on_filter,
-                on_submit = function() list_w:focus() end },
-      ui.list{ items = s.bind.rows, id = "list", focus = true, grow = 1, empty = "Nothing here",
-               on_select = on_select, on_activate = function(_, i) activate(i) end },
-    },
-    ui.column{ grow = 1,
-      ui.canvas{ id = "view", grow = 1, on_draw = draw, on_press = on_press },
-      tab_row("tabs2", true),
-      ui.field{ id = "search2", placeholder = "Filter (Ctrl+F)", hidden = true, on_change = on_filter,
-                on_submit = function() list_w:focus() end },
-      ui.list{ items = s.bind.rows, id = "list2", grow = 1, hidden = true, empty = "Nothing here",
-               on_select = on_select, on_activate = function(_, i) activate(i) end },
-      ui.text{ id = "status", s.bind.status, style = "small" },
-    },
-  },
+  ui.canvas{ id = "view", grow = 1, keys = true, drag = true, focus = true,
+             on_draw = function(c, w, h) draw(c, w, h) end,
+             on_press = function(c, x, y) on_press(c, x, y) end,
+             on_drag = function(c, x, y) on_drag(c, x, y) end,
+             on_release = function(c, x, y) on_release(c, x, y) end,
+             on_key = function(c, k, t, m) on_key(c, k, t, m) end },
 }
-list_a, list_b = win:find("list"), win:find("list2")
-field_a, field_b = win:find("search"), win:find("search2")
-list_w = list_a
 view = win:find("view")
 
-local function sel_row() return list_w and rows[list_w:selected() or 0] end
-
-win:command{ id = "toggle", title = "Play / pause", keys = "Space", fn = toggle }
-win:command{ id = "prev", title = "Previous track", keys = "[", fn = prev_track }
-win:command{ id = "next", title = "Next track", keys = "]", fn = next_track }
-win:command{ id = "stop", title = "Stop", keys = "s", fn = stop }
-win:command{ id = "find", title = "Filter the list", keys = "Ctrl+F", fn = function()
-  if compact == "mini" then ui.toast("Make the window larger to filter", 1500); return end
-  (compact == "compact" and field_b or field_a):focus()
-end }
-for i, name in ipairs(TABS) do
-  win:command{ id = "tab_" .. name, title = "Show " .. TAB_LABEL[name], keys = tostring(i),
-               fn = function() set_tab(name) end }
+local function cmd(id, title, keys, fn)
+  win:command{ id = id, title = title, keys = keys, fn = fn }
 end
-win:command{ id = "back", title = "Back", keys = "Bksp", fn = pop }
-win:command{ id = "play_next", title = "Play next (the selected song, album, artist or playlist)", keys = "n",
-             fn = function() enqueue(row_tracks(sel_row()), true) end }
-win:command{ id = "add_queue", title = "Add to queue", keys = "a",
-             fn = function() enqueue(row_tracks(sel_row()), false) end }
-win:command{ id = "remove_queue", title = "Remove from queue", keys = "x", fn = function()
-  local r = sel_row()
-  if r and r.kind == "qtrack" then remove_from_queue(r.idx) else ui.toast("Select a song in the Queue tab", 1500) end
-end }
-win:command{ id = "clear_queue", title = "Clear the queue", fn = function()
+cmd("toggle", "Play / pause", nil, toggle)
+for i, name in ipairs(SECTIONS) do
+  cmd("sec_" .. name, "Show " .. SEC_LABEL[name], "Ctrl+" .. i, function() set_section(name); focus = "list"; redraw() end)
+end
+cmd("prev", "Previous track", "Ctrl+Left", prev_track)
+cmd("next", "Next track", "Ctrl+Right", next_track)
+cmd("seek_back", "Seek back 10 s", "Ctrl+Aa+Left", function() seek(-10000) end)
+cmd("seek_fwd", "Seek forward 10 s", "Ctrl+Aa+Right", function() seek(10000) end)
+cmd("vol_up", "Volume up", "Ctrl+Up", function() volume(5) end)
+cmd("vol_down", "Volume down", "Ctrl+Down", function() volume(-5) end)
+cmd("mute", "Mute / unmute", "Ctrl+M", toggle_mute)
+cmd("shuffle", "Shuffle on / off", "Ctrl+H", toggle_shuffle)
+cmd("repeat", "Repeat: off / all / one", "Ctrl+L", cycle_repeat)
+cmd("sleep", "Sleep timer: off / 15 / 30 / 60 min", "Ctrl+T", cycle_sleep)
+cmd("now", "Now playing", "Ctrl+P", function()
+  pinned_now = not pinned_now
+  if pinned_now then focus = "detail"; if mode ~= "wide" then opened = true end else close_detail() end
+  redraw()
+end)
+cmd("goto", "Go to the playing album", "Ctrl+G", go_to_playing)
+cmd("play_next", "Play the selection next", "Ctrl+N", function() enqueue(selected_tracks(), true) end)
+cmd("add_queue", "Add the selection to the queue", "Ctrl+E", function() enqueue(selected_tracks(), false) end)
+cmd("remove_queue", "Remove the selected song from the queue", "Ctrl+X", function()
+  local e = section == "queue" and focus == "list" and cur_entry()
+  if e then remove_from_queue(e.qi) else ui.toast("Select a song in the Queue first", 1500) end
+end)
+cmd("clear_queue", "Clear the queue", nil, function()
   if stream then stream:close(); stream = nil end
   queue, queue_orig, qpos, queue_name, cur_t = {}, {}, 0, "", nil
   save_queue()
-  refresh_rows()
+  changed()
   refresh()
-end }
-win:command{ id = "now", title = "Now playing / browse", keys = "v", fn = function()
-  pinned_now = not pinned_now
+end)
+cmd("stop", "Stop", "Ctrl+S", stop)
+cmd("filter", "Filter the list", "Ctrl+F", function()
+  focus = "list"
+  ui.toast("Type to filter; Esc clears", 1500)
   redraw()
-end }
-win:command{ id = "goto", title = "Go to the playing album", keys = "g", fn = go_to_playing }
-win:command{ id = "shuffle", title = "Shuffle on / off", keys = "h", fn = toggle_shuffle }
-win:command{ id = "repeat", title = "Repeat: off / all / one", keys = "l", fn = cycle_repeat }
-win:command{ id = "sleep", title = "Sleep timer: off / 15 / 30 / 60 min", keys = "t", fn = cycle_sleep }
-win:command{ id = "mute", title = "Mute / unmute", keys = "m", fn = toggle_mute }
-win:command{ id = "rescan", title = "Rescan the library", keys = "Ctrl+R", fn = scan }
-win:command{ id = "vol_down", title = "Volume down", keys = "Ctrl+Down", fn = function() volume(-10) end }
-win:command{ id = "vol_up", title = "Volume up", keys = "Ctrl+Up", fn = function() volume(10) end }
-win:command{ id = "seek_back", title = "Seek back 10 s", keys = "Left", hidden = true, fn = function() seek(-10000) end }
-win:command{ id = "seek_fwd", title = "Seek forward 10 s", keys = "Right", hidden = true, fn = function() seek(10000) end }
+end)
+cmd("rescan", "Rescan the library", "Ctrl+R", scan)
 
 -- Another app opened a track or playlist here (Files, Recorder: tb.apps.open).
 -- A library track plays with its album as the queue; anything else with its
@@ -1786,37 +2226,35 @@ open_path = function(path)
   local name = base_of(norm)
   local ext = ext_of(name)
   if PL_EXT[ext] then
-    local pl
-    for _, p in ipairs(playlists) do if p.path:lower() == norm:lower() then pl = p end end
+    local pl, pi
+    for i, p in ipairs(playlists) do if p.path:lower() == norm:lower() then pl, pi = p, i end end
     pl = pl or { path = norm, name = strip_ext(name) }
     local list = load_playlist(pl)
     if #list == 0 then ui.toast("Nothing to play in " .. pl.name, 2000); return end
-    stack, tab = {}, "playlists"
-    push("playlist", pl)
+    if pi then set_section("playlists"); lists.playlists.sel = pi end
     play_list(list, 1, pl.name)
     return
   end
   if not AUDIO_EXT[ext] then ui.toast("Music can't play ." .. ext .. " files", 2000); return end
   local t = by_path[norm:lower()]
   if t and t.album_ref then
-    stack, tab = {}, "albums"
-    push("album", t.album_ref)
-    for i, o in ipairs(t.album_ref.tracks) do
-      if o == t then play_list(t.album_ref.tracks, i, t.album_ref.name); return end
-    end
+    show_album(t.album_ref, t)
+    play_list(t.album_ref.tracks, index_of(t.album_ref.tracks, t) or 1, t.album_ref.name)
+    return
   end
   local dir = dir_of(norm)
   local list = {}
-  local ok, entries = pcall(fs.list, dir)
-  for _, e in ipairs(ok and entries or {}) do
+  local ok, ents = pcall(fs.list, dir)
+  for _, e in ipairs(ok and ents or {}) do
     if not e.dir and AUDIO_EXT[ext_of(e.name)] then list[#list + 1] = track_for(dir .. "/" .. e.name) end
   end
   if #list == 0 then list[1] = track_for(norm) end
   table.sort(list, function(a, b) return sort_key(a.name) < sort_key(b.name) end)
-  for i, o in ipairs(list) do
-    if o.path == norm then play_list(list, i, base_of(dir)); return end
-  end
-  play_list(list, 1, base_of(dir))
+  local start = 1
+  for i, o in ipairs(list) do if o.path == norm then start = i end end
+  play_list(list, start, base_of(dir))
+  pinned_now = true
+  focus = "detail"
 end
 
 function on_command(id, arg)
@@ -1831,7 +2269,9 @@ load_queue()
 if queue[qpos] then cur_t = queue[qpos] end
 poll()
 scan()
-timer.every(1000, function()
+-- Twice a second: the progress while playing, and volume / route / sleep
+-- changes made elsewhere.
+timer.every(500, function()
   if sleep_ends > 0 and timer.now() >= sleep_ends then
     sleep_ends, sleep_min = 0, 0
     if stream then stream:pause() end
@@ -1839,6 +2279,8 @@ timer.every(1000, function()
     refresh()
     return
   end
-  local v, r = audio.volume(), audio.route()
-  if v ~= vol or r ~= route or sleep_ends > 0 or (stream and state ~= "playing") then refresh() end
+  local ov, oroute, was = vol, route, state
+  poll()
+  if state == "playing" then beat = beat + 0.5 end
+  if ov ~= vol or oroute ~= route or state == "playing" or was ~= state then redraw() end
 end)
