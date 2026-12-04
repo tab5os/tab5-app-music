@@ -1,15 +1,13 @@
-# Music: a FLAC / MP3 / WAV library player for sd:/music (and home:/music):
-# songs, albums, artists, M3U8/M3U/M4U playlists and a play queue, with album
-# art (embedded ID3 APIC / FLAC PICTURE, or cover.jpg / folder.jpg) as covers
-# and thumbnails.
+# Music (API level 5): FLAC / MP3 / WAV library player with songs, albums, artists,
+# .m3u playlists (sd:/music/Playlists) and a play queue; keyboard-first.
 id          = "com.tab5os.music"
 name        = "Music"
-version     = "3.1.0"
-api         = 4                       # ui.picture + c:image, ranged tb.fs.read (level 4)
+version     = "4.1.0"
+api         = 5
 entry       = "main.lua"
-memory_mb   = 8                       # tag cache and indexes (~2.5 KB a track)
+memory_mb   = 8
 permissions = ["storage:music", "files"]
-background  = true                    # keeps advancing to the next track off screen
+background  = true
 
 [[commands]]
 id    = "rescan"
